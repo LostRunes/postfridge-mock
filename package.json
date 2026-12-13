@@ -1,0 +1,13 @@
+{
+  "name": "postfridge-mock",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Interactive web preview of the PostFridge app, running against the live PostFridge API.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

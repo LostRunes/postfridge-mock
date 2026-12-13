@@ -1,0 +1,1079 @@
+/* PostFridge phone app: a web port of the Flutter screens, running on the
+   live API through PF.api. Splash, sign in (password or emailed code),
+   Home (For You + Following), Explore, Notifications, Profile, post
+   detail with video, comments, other people's profiles, and Write. */
+(function () {
+  const { api } = PF;
+  const { animate, enter, spring, stagger } = MK;
+
+  const app = document.getElementById('app');
+  const layers = app.querySelector('.layers');
+  const overlay = app.querySelector('.overlay');
+
+  const S = {
+    user: null,
+    tab: 'home',
+    homeMode: 'foryou',
+    topics: [],
+    firstPost: null,
+    lastInteract: 0,
+  };
+
+  /* ---------- helpers ---------- */
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const ic = (n, c = '') => `<span class="ms ${c}" aria-hidden="true">${n}</span>`;
+  const $ = (sel, root = app) => root.querySelector(sel);
+  const safeUrl = (u) => (u && /^https?:\/\//i.test(String(u).trim()) ? String(u).trim() : null);
+  const initials = (n) => String(n || '?').replace(/^@/, '').split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || '?';
+  function avatar(url, name, size = 36) {
+    const u = safeUrl(url), i = initials(name);
+    return `<span class="av" style="--s:${size}px" data-i="${esc(i)}">${u ? `<img src="${esc(u)}" alt="" loading="lazy">` : esc(i)}</span>`;
+  }
+  const compact = (n) => {
+    n = Number(n) || 0;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1).replace(/\.0$/, '')}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1).replace(/\.0$/, '')}k`;
+    return String(n);
+  };
+  function ago(d) {
+    if (!d) return '';
+    const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+    if (s < 60) return 'just now';
+    const m = Math.floor(s / 60);
+    if (m < 60) return `${m}m`;
+    const h = Math.floor(m / 60);
+    if (h < 24) return `${h}h`;
+    const days = Math.floor(h / 24);
+    if (days < 7) return `${days}d`;
+    return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
+  }
+  const handle = (u) => (u ? `@${String(u).replace(/^@/, '')}` : 'a writer');
+  const topicName = (id) => S.topics.find((t) => t.id === id)?.name || String(id).toLowerCase().replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
+  const textOf = (html) => new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
+  const isMe = (id) => !!S.user && !!id && id === S.user.accountId;
+
+  /* ---------- post body: placeholders, then a strict allow-list ---------- */
+  const DROP = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT', 'BASE', 'FRAME', 'FRAMESET', 'VIDEO', 'AUDIO', 'SOURCE', 'TITLE', 'HEAD']);
+  const KEEP = new Set(['P', 'BR', 'B', 'STRONG', 'I', 'EM', 'U', 'S', 'STRIKE', 'DEL', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'BLOCKQUOTE', 'A', 'IMG', 'SPAN', 'DIV', 'PRE', 'CODE', 'HR', 'FIGURE', 'FIGCAPTION', 'SUB', 'SUP', 'MARK', 'SMALL']);
+  function sanitize(html) {
+    // DOMParser documents are inert: nothing here runs or loads.
+    const root = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html').body.firstElementChild;
+    (function clean(node) {
+      for (const el of [...node.children]) {
+        const tag = el.tagName.toUpperCase();
+        if (DROP.has(tag)) { el.remove(); continue; }
+        clean(el);
+        if (!KEEP.has(tag)) { el.replaceWith(...el.childNodes); continue; }
+        for (const a of [...el.attributes]) {
+          const n = a.name.toLowerCase(), v = a.value.trim();
+          const ok = (tag === 'A' && n === 'href' && /^https?:\/\//i.test(v)) || (tag === 'IMG' && (n === 'alt' || (n === 'src' && /^https?:\/\//i.test(v))));
+          if (!ok) el.removeAttribute(a.name);
+        }
+        if (tag === 'A') { el.setAttribute('target', '_blank'); el.setAttribute('rel', 'noopener noreferrer'); }
+        if (tag === 'IMG') {
+          if (!el.getAttribute('src')) { el.remove(); continue; }
+          el.setAttribute('loading', 'lazy');
+        }
+      }
+    })(root);
+    return root.innerHTML;
+  }
+  function renderBody(p) {
+    // Inline images are {{POST_IMAGE_n}} placeholders that index pictureLinks (same as the app).
+    let body = String(p.body || '').replace(/\{\{POST_IMAGE_(\d+)\}\}/g, (_, i) => esc(p.pictures[Number(i)] || ''));
+    if (!/<[a-z][\s\S]*>/i.test(body)) body = body.split(/\n\s*\n/).map((b) => `<p>${esc(b.trim()).replace(/\n/g, '<br>')}</p>`).join('');
+    return sanitize(body);
+  }
+  // Same conversion as the app's compose screen.
+  function toHtml(text) {
+    return text.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean).map((b) => {
+      if (b.startsWith('> ')) return `<blockquote>${esc(b.slice(2))}</blockquote>`;
+      if (b.startsWith('## ')) return `<h2>${esc(b.slice(3))}</h2>`;
+      return `<p>${esc(b).replace(/\n/g, '<br/>')}</p>`;
+    }).join('');
+  }
+
+  /* ---------- toast, overlay, dialog ---------- */
+  let toastTimer;
+  function toast(msg, icon = 'check_circle') {
+    const t = $('.toast');
+    t.innerHTML = `${ic(icon)}<span>${esc(msg)}</span>`;
+    t.hidden = false;
+    enter(t, { y: 30, scale: 0.96 });
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(async () => {
+      await animate(t, { opacity: 0, y: 20 }, { duration: 0.2 });
+      t.hidden = true;
+    }, 2800);
+  }
+  function openOverlay(kind, html) {
+    overlay.innerHTML = `<div class="scrim" data-act="closeOverlay"></div><div class="${kind}">${html}</div>`;
+    overlay.hidden = false;
+    const scrim = overlay.firstElementChild, box = overlay.lastElementChild;
+    animate(scrim, { opacity: [0, 1] }, { duration: 0.2 });
+    if (kind === 'modal-sheet') animate(box, { y: ['100%', '0%'] }, spring.sheet);
+    else {
+      animate(box, { opacity: [0, 1] }, { duration: 0.15 });
+      animate(box, { scale: [0.9, 1] }, spring.bouncy);
+    }
+    return box;
+  }
+  async function closeOverlay() {
+    if (overlay.hidden) return;
+    const scrim = overlay.firstElementChild, box = overlay.lastElementChild;
+    overlay._onClose?.();
+    overlay._onClose = null;
+    const p = box.classList.contains('modal-sheet')
+      ? animate(box, { y: '100%' }, { duration: 0.22, ease: [0.4, 0, 1, 1] })
+      : animate(box, { opacity: 0, scale: 0.94 }, { duration: 0.15 });
+    animate(scrim, { opacity: 0 }, { duration: 0.2 });
+    await p;
+    overlay.hidden = true;
+    overlay.innerHTML = '';
+  }
+  function dialog({ title, body, confirm, cancel = 'Cancel', danger = false }) {
+    return new Promise((resolve) => {
+      const box = openOverlay('dialog', `
+        <h3>${esc(title)}</h3><p>${esc(body)}</p>
+        <div class="dialog-actions">
+          <button class="btn text sm" data-dlg="0">${esc(cancel)}</button>
+          <button class="btn ${danger ? 'danger' : 'primary'} sm" data-dlg="1">${esc(confirm)}</button>
+        </div>`);
+      overlay._onClose = () => resolve(false);
+      box.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-dlg]');
+        if (!b) return;
+        overlay._onClose = null;
+        resolve(b.dataset.dlg === '1');
+        closeOverlay();
+      });
+    });
+  }
+
+  /* ---------- shared bits of UI ---------- */
+  const skeleton = (n = 3) => Array.from({ length: n }, () => '<div class="sk"><i class="s"></i><i class="h"></i><i></i><i class="s"></i></div>').join('');
+  const stateHtml = (icon, title, text, retry = false) =>
+    `<div class="state">${ic(icon)}<b>${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ''}${retry ? `<button class="btn ghost sm" data-retry>${ic('refresh')} Try again</button>` : ''}</div>`;
+  const errorHtml = (e) => stateHtml('cloud_off', "Couldn't load this", e?.message || 'Something went wrong.', true);
+  const busy = (btn, on, label) => {
+    if (!btn) return;
+    if (on) {
+      btn._label = btn.innerHTML;
+      btn.classList.add('busy');
+      btn.innerHTML = `<span class="spin"></span>${label ? ` ${esc(label)}` : ''}`;
+    } else {
+      btn.classList.remove('busy');
+      if (btn._label != null) btn.innerHTML = btn._label;
+    }
+  };
+  const segHtml = (opts, active) => {
+    const i = Math.max(0, opts.findIndex(([id]) => id === active));
+    return `<div class="seg" role="tablist" data-i="${i}"><span class="seg-ind" style="width:calc((100% - 8px) / ${opts.length});transform:translateX(${i * 100}%)"></span>${opts
+      .map(([id, label]) => `<button role="tab" class="${id === active ? 'on' : ''}" aria-selected="${id === active}" data-act="seg" data-arg="${id}">${esc(label)}</button>`)
+      .join('')}</div>`;
+  };
+  function setSeg(seg, id) {
+    const btns = [...seg.querySelectorAll('button')];
+    const i = btns.findIndex((b) => b.dataset.arg === id);
+    const from = Number(seg.dataset.i) || 0;
+    if (i < 0) return;
+    seg.dataset.i = i;
+    btns.forEach((b, j) => { b.classList.toggle('on', j === i); b.setAttribute('aria-selected', String(j === i)); });
+    animate(seg.querySelector('.seg-ind'), { x: [`${from * 100}%`, `${i * 100}%`] }, spring.snappy);
+  }
+
+  function postCard(p, { unread = false } = {}) {
+    const t = safeUrl(p.thumb);
+    const play = p.isVideo ? `<span class="play">${ic('play_circle', 'fill')}</span>` : '';
+    const thumb = t ? `<span class="thumb"><img src="${esc(t)}" alt="" loading="lazy">${play}</span>` : p.isVideo ? `<span class="thumb">${play}</span>` : '';
+    const topic = p.types[0] ? `<span class="chip sm">${esc(topicName(p.types[0]))}</span>` : '';
+    const preview = p.preview ? textOf(p.preview) : '';
+    return `<div class="card" role="button" tabindex="0" data-act="openPost" data-id="${esc(p.id)}"${unread && p.feedId != null ? ` data-feed="${esc(p.feedId)}"` : ''}>
+      <span class="c-author">${avatar(p.authorImage, p.author, 24)}<b>${esc(handle(p.author))}</b>${p.createdAt ? `<span class="dot"></span><span class="when">${esc(ago(p.createdAt))}</span>` : ''}</span>
+      <span class="c-body"><span class="c-text"><h4>${esc(p.headline || 'Untitled')}</h4>${preview ? `<p>${esc(preview)}</p>` : ''}</span>${thumb}</span>
+      <span class="c-meta"><span>${ic('favorite')}${compact(p.likes)}</span><span>${ic('visibility')}${compact(p.views)}</span><span>${ic('chat_bubble')}${compact(p.comments)}</span>${topic}</span>
+    </div>`;
+  }
+  function miniRow(p, i) {
+    const t = safeUrl(p.thumb);
+    return `<div class="mini" role="button" tabindex="0" data-act="openPost" data-id="${esc(p.id)}">
+      <span class="rank">${i + 1}</span>
+      <span class="c-text"><h4>${esc(p.headline || 'Untitled')}</h4><span class="c-meta"><span>${esc(handle(p.author))}</span><span>${ic('favorite')}${compact(p.likes)}</span><span>${ic('visibility')}${compact(p.views)}</span></span></span>
+      ${t ? `<span class="thumb"><img src="${esc(t)}" alt="" loading="lazy">${p.isVideo ? `<span class="play">${ic('play_circle', 'fill')}</span>` : ''}</span>` : ''}
+    </div>`;
+  }
+  const personRow = (u, sub) => `<div class="person" role="button" tabindex="0" data-act="openUser" data-id="${esc(u.accountId)}">${avatar(u.avatar, u.username, 44)}<span class="who"><b>${esc(u.displayName || handle(u.username))}</b><span>${esc(sub || handle(u.username))}</span></span>${ic('chevron_right', 'muted')}</div>`;
+
+  /* ---------- infinite list over a page or cursor API ---------- */
+  function pager(container, { load, item, start = 0, empty, skeletons = 3, initial, onPage }) {
+    container.innerHTML = '<div class="items"></div><div class="pstatus"></div><div class="sentinel"></div>';
+    const items = container.children[0], status = container.children[1], sentinel = container.children[2];
+    const st = { next: start, loading: false, done: false, all: [] };
+    const root = container.closest('.scroll, .sheet-scroll');
+
+    function add(list) {
+      const before = items.children.length;
+      items.insertAdjacentHTML('beforeend', list.map((x, i) => item(x, st.all.length + i)).join(''));
+      const fresh = [...items.children].slice(before);
+      if (fresh.length) {
+        animate(fresh, { opacity: [0, 1] }, { duration: 0.3, delay: stagger(0.04) });
+        animate(fresh, { y: [10, 0] }, { ...spring.soft, delay: stagger(0.04) });
+      }
+      st.all.push(...list);
+    }
+    function nearEnd() {
+      if (!root || !container.isConnected || container.closest('[hidden]')) return false;
+      return sentinel.getBoundingClientRect().top - root.getBoundingClientRect().bottom < 400;
+    }
+    async function more() {
+      if (st.loading || st.done || !container.isConnected) return;
+      st.loading = true;
+      status.innerHTML = st.all.length ? '<div class="more-spin"><span class="spin"></span></div>' : skeleton(skeletons);
+      let ok = false;
+      try {
+        const res = await load(st.next);
+        status.innerHTML = '';
+        add(res.items);
+        onPage?.(res.items, st);
+        if (res.next == null) {
+          st.done = true;
+          if (!st.all.length && empty) status.innerHTML = stateHtml(...empty);
+        } else st.next = res.next;
+        ok = true;
+      } catch (e) {
+        if (!api.signedIn && e.status === 401) { status.innerHTML = ''; return; }
+        status.innerHTML = errorHtml(e);
+        status.querySelector('[data-retry]').addEventListener('click', () => more());
+      } finally {
+        st.loading = false;
+      }
+      if (ok && !st.done && nearEnd()) more();
+    }
+    const io = new IntersectionObserver((entries) => {
+      if (!container.isConnected) { io.disconnect(); return; }
+      if (entries.some((e) => e.isIntersecting)) more();
+    }, { root, rootMargin: '0px 0px 400px 0px' });
+    io.observe(sentinel);
+    if (initial) {
+      add(initial.items);
+      onPage?.(initial.items, st);
+      if (initial.next == null) {
+        st.done = true;
+        if (!st.all.length && empty) status.innerHTML = stateHtml(...empty);
+      } else st.next = initial.next;
+    } else more();
+    return { st, more, reload() { items.innerHTML = ''; Object.assign(st, { next: start, done: false, all: [] }); more(); } };
+  }
+
+  /* ---------- navigation stack ---------- */
+  let stack = [];
+  const top = () => stack[stack.length - 1];
+  const ctrls = new WeakMap();
+
+  function mount(name, params) {
+    const def = Screens[name];
+    const el = document.createElement('section');
+    el.className = `screen ${def.cls || ''}`;
+    el.innerHTML = def.html(params);
+    layers.appendChild(el);
+    const entry = { name, el, params, def, state: {} };
+    def.mount?.(el, params, entry);
+    return entry;
+  }
+  function destroy(entry) {
+    entry.def.unmount?.(entry.el, entry);
+    entry.el.remove();
+  }
+  function setRoot(name, params) {
+    closeOverlay();
+    const old = stack;
+    const entry = mount(name, params);
+    stack = [entry];
+    animate(entry.el, { opacity: [0, 1] }, { duration: 0.25 });
+    animate(entry.el, { scale: [0.97, 1] }, spring.soft);
+    old.forEach((e) => {
+      e.el.style.pointerEvents = 'none';
+      e.el.style.zIndex = 0;
+      entry.el.style.zIndex = 1;
+      animate(e.el, { opacity: 0 }, { duration: 0.25 }).then(() => destroy(e));
+    });
+    return entry;
+  }
+  function push(name, params) {
+    const prev = top();
+    const entry = mount(name, params);
+    stack.push(entry);
+    // Always above the screen underneath (setRoot can leave the root at z-index 1).
+    entry.el.style.zIndex = String(stack.length + 1);
+    animate(entry.el, { x: ['100%', '0%'] }, spring.snappy);
+    if (prev) {
+      animate(prev.el, { x: '-24%' }, spring.snappy);
+      prev.el.classList.add('covered');
+    }
+    return entry;
+  }
+  async function pop() {
+    if (stack.length < 2) return;
+    const e = stack.pop();
+    const prev = top();
+    prev.el.classList.remove('covered');
+    animate(prev.el, { x: '0%' }, spring.snappy);
+    e.el.style.pointerEvents = 'none';
+    await animate(e.el, { x: '100%' }, { duration: 0.24, ease: [0.4, 0, 0.6, 1] });
+    destroy(e);
+  }
+  function popAll() {
+    while (stack.length > 1) destroy(stack.pop());
+    const root = top();
+    if (root) {
+      root.el.classList.remove('covered');
+      animate(root.el, { x: '0%' }, { duration: 0 });
+    }
+  }
+
+  /* ---------- session ---------- */
+  function setUser(user) {
+    S.user = user;
+    window.dispatchEvent(new CustomEvent('pf-user', { detail: user }));
+  }
+  const stat = (detail) => window.dispatchEvent(new CustomEvent('pf-stat', { detail }));
+  function enterShell() {
+    S.tab = 'home';
+    S.homeMode = 'foryou';
+    setRoot('shell');
+  }
+  async function loadTopics() {
+    if (S.topics.length) return S.topics;
+    try {
+      S.topics = await api.postTypes();
+      window.dispatchEvent(new CustomEvent('pf-topics', { detail: S.topics }));
+    } catch { /* the chips just stay empty */ }
+    return S.topics;
+  }
+  window.addEventListener('pf-expired', () => {
+    if (!S.user) return;
+    setUser(null);
+    setRoot('login');
+    setTimeout(() => toast('Your session ended. Please sign in again.', 'lock'), 300);
+  });
+
+  /* ---------- screens ---------- */
+  const authHead = (title, sub) => `
+    <span class="auth-logo"><img src="assets/logo.jpg" alt="PostFridge"></span>
+    <h1>${title}</h1><p class="sub">${sub}</p>`;
+  const emailOk = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v.trim());
+  function showErr(form, msg) {
+    const box = $('.err', form);
+    box.innerHTML = `${ic('error')}<span>${esc(msg)}</span>`;
+    box.hidden = false;
+    animate(box, { x: [-8, 8, -5, 5, 0] }, { duration: 0.35 });
+  }
+
+  const Screens = {
+    splash: {
+      html: () => `<div class="splash"><span class="auth-logo"><img src="assets/logo.jpg" alt=""></span><b>Postfridge</b><p data-ref="msg"></p></div>`,
+      mount(el) {
+        animate($('.auth-logo', el), { scale: [0.6, 1], rotate: [-8, 0] }, spring.bouncy);
+        animate($('b', el), { opacity: [0, 1], y: [10, 0] }, { duration: 0.4, delay: 0.15 });
+        boot(el);
+      },
+    },
+
+    login: {
+      html: () => `<form class="auth" data-submit="signIn" novalidate>
+        ${authHead('Welcome back', 'Sign in to PostFridge with your account.')}
+        <div class="field"><label for="lgEmail">Email</label><span class="input">${ic('mail')}<input id="lgEmail" type="email" autocomplete="username" placeholder="you@example.com" required></span></div>
+        <div class="field"><label for="lgPass">Password</label><span class="input">${ic('lock')}<input id="lgPass" type="password" autocomplete="current-password" placeholder="Your password" required><button type="button" class="icon-btn" data-act="peek" aria-label="Show password" style="width:34px;height:34px">${ic('visibility')}</button></span></div>
+        <div class="err" hidden></div>
+        <button class="btn primary" type="submit" data-ref="go">Sign in</button>
+        <div class="or">or</div>
+        <button class="btn ghost" type="button" data-act="codeLogin">${ic('pin')} Email me a sign-in code</button>
+        <p class="fine">${ic('shield')} This talks to the live PostFridge server. Your password goes straight to it and is never stored here.</p>
+      </form>`,
+      mount(el) {
+        animate([...el.querySelector('.auth').children], { opacity: [0, 1], y: [14, 0] }, { duration: 0.35, delay: stagger(0.04) });
+        ctrls.set(el, {
+          peek(btn) {
+            const inp = $('#lgPass', el);
+            inp.type = inp.type === 'password' ? 'text' : 'password';
+            btn.innerHTML = ic(inp.type === 'password' ? 'visibility' : 'visibility_off');
+          },
+          async signIn(form) {
+            const email = $('#lgEmail', el).value, pass = $('#lgPass', el).value;
+            $('.err', form).hidden = true;
+            if (!emailOk(email)) return showErr(form, 'Enter a valid email address.');
+            if (!pass) return showErr(form, 'Enter your password.');
+            const go = $('[data-ref="go"]', el);
+            busy(go, true, 'Signing in…');
+            try {
+              const user = await api.loginWithPassword(email, pass);
+              setUser(user);
+              enterShell();
+              setTimeout(() => toast(`Signed in as ${handle(user.username)}`), 350);
+            } catch (e) {
+              busy(go, false);
+              showErr(form, e.message);
+            }
+          },
+          async codeLogin(btn) {
+            const form = $('.auth', el), email = $('#lgEmail', el).value;
+            $('.err', form).hidden = true;
+            if (!emailOk(email)) return showErr(form, 'Enter your email first, then ask for a code.');
+            busy(btn, true, 'Sending code…');
+            try {
+              const flow = await api.requestLoginCode(email);
+              busy(btn, false);
+              push('otp', { flow });
+            } catch (e) {
+              busy(btn, false);
+              showErr(form, e.status === 404 ? "We couldn't find an account with this email." : e.message);
+            }
+          },
+        });
+      },
+    },
+
+    otp: {
+      html: ({ flow }) => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Back">${ic('arrow_back')}</button></div>
+        <form class="auth" data-submit="verify" novalidate style="padding-top:8px">
+          <h1>Check your email</h1>
+          <p class="sub">We sent a sign-in code to <b>${esc(flow.email)}</b>. It expires in a few minutes.</p>
+          <span class="input"><input class="otp" id="otpIn" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="••••••" aria-label="Sign-in code"></span>
+          <div class="err" hidden></div>
+          <button class="btn primary" type="submit" data-ref="go">Verify and sign in</button>
+          <button class="btn text" type="button" data-act="resend" style="width:100%">Send a new code</button>
+        </form>`,
+      mount(el, { flow }) {
+        setTimeout(() => $('#otpIn', el)?.focus({ preventScroll: true }), 350);
+        ctrls.set(el, {
+          async verify(form) {
+            const code = $('#otpIn', el).value.replace(/\D/g, '');
+            $('.err', form).hidden = true;
+            if (code.length < 4) return showErr(form, 'Enter the code from the email.');
+            const go = $('[data-ref="go"]', el);
+            busy(go, true, 'Checking…');
+            try {
+              const user = await api.loginWithCode(flow, code);
+              setUser(user);
+              enterShell();
+              setTimeout(() => toast(`Signed in as ${handle(user.username)}`), 350);
+            } catch (e) {
+              busy(go, false);
+              showErr(form, e.status === 400 || e.status === 401 ? "That code didn't work. Check it, or send a new one." : e.message);
+            }
+          },
+          async resend(btn) {
+            busy(btn, true, 'Sending…');
+            try {
+              const fresh = await api.requestLoginCode(flow.email);
+              flow.requestId = fresh.requestId;
+              toast('A new code is on its way', 'mail');
+            } catch (e) {
+              toast(e.message, 'error');
+            }
+            busy(btn, false);
+          },
+        });
+      },
+    },
+
+    shell: {
+      html: () => `<div class="panes">${TABS.map((t) => `<div class="pane" data-pane="${t.id}" hidden></div>`).join('')}</div>
+        <nav class="nav" aria-label="Tabs">
+          <button class="nav-btn" data-act="tab" data-arg="home">${ic('home')}<span>Home</span></button>
+          <button class="nav-btn" data-act="tab" data-arg="explore">${ic('explore')}<span>Explore</span></button>
+          <button class="nav-write" data-act="compose" aria-label="Write a post">${ic('edit')}</button>
+          <button class="nav-btn" data-act="tab" data-arg="alerts">${ic('notifications')}<span>Alerts</span></button>
+          <button class="nav-btn" data-act="tab" data-arg="profile">${ic('person')}<span>Profile</span></button>
+        </nav>`,
+      mount(el, params, entry) {
+        shellEntry = entry;
+        entry.state.rendered = {};
+        switchTab(S.tab, true);
+      },
+      // The old shell is destroyed after the new one mounts (fade-out), so only clear our own reference.
+      unmount(el, entry) { if (shellEntry === entry) shellEntry = null; },
+    },
+
+    post: {
+      html: () => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Back">${ic('arrow_back')}</button><h2></h2>
+          <button class="icon-btn" data-act="copyLink" aria-label="Copy link">${ic('link')}</button></div>
+        <div class="scroll"><div class="pad" data-ref="body">${skeleton(1)}<div class="sk"><i></i><i></i><i></i><i class="s"></i><i></i><i></i></div></div></div>
+        <div class="p-actions" data-ref="actions" hidden></div>`,
+      mount(el, { id, feedId }) {
+        const c = { post: null, saved: false };
+        ctrls.set(el, c);
+        if (feedId != null) api.markRead([Number(feedId)]).catch(() => {});
+        const body = $('[data-ref="body"]', el), actions = $('[data-ref="actions"]', el);
+
+        function renderActions() {
+          const p = c.post;
+          actions.innerHTML = `
+            <button class="act like ${p.liked ? 'on' : ''}" data-act="like" aria-pressed="${p.liked}">${ic('favorite')}<span>${compact(p.likes)}</span></button>
+            <button class="act grow" data-act="comments">${ic('chat_bubble')}<span>${p.comments ? `${compact(p.comments)} comment${p.comments === 1 ? '' : 's'}` : 'Add a comment'}</span></button>
+            <button class="act icon ${c.saved ? 'on' : ''}" data-act="save" aria-pressed="${c.saved}" aria-label="${c.saved ? 'Remove from saved' : 'Save'}">${ic(c.saved ? 'bookmark_added' : 'bookmark')}</button>`;
+        }
+        function videoHtml(p) {
+          const poster = safeUrl(p.pictures[0] || p.thumb);
+          const st = String(p.status || '').toUpperCase();
+          const url = safeUrl(p.videoUrl);
+          if (url && st !== 'PROCESSING' && st !== 'FAILED') {
+            return `<div class="p-video"><video src="${esc(url)}" ${poster ? `poster="${esc(poster)}"` : ''} controls playsinline preload="metadata"></video></div>`;
+          }
+          const msg = st === 'FAILED' ? [ic('error'), "This video couldn't be processed."]
+            : st === 'PROCESSING' ? [ic('hourglass_top'), 'This video is still processing. Check back in a minute.']
+            : [ic('videocam_off'), "This video isn't available right now."];
+          return `<div class="p-video">${poster ? `<div class="poster"><img src="${esc(poster)}" alt=""></div>` : ''}<div class="vstate">${msg[0]}<span>${msg[1]}</span></div></div>`;
+        }
+        async function load() {
+          try {
+            const [p, saved] = await Promise.all([api.getPost(id), api.isSaved(id).catch(() => false)]);
+            if (!el.isConnected) return;
+            c.post = p;
+            c.saved = saved;
+            const cover = p.isVideo || /<img/i.test(p.body) ? null : safeUrl(p.pictures[0] || p.thumb);
+            const words = textOf(p.body).split(' ').filter(Boolean).length;
+            body.innerHTML = `
+              ${p.isVideo ? videoHtml(p) : cover ? `<div class="p-cover"><img src="${esc(cover)}" alt=""></div>` : ''}
+              ${p.types.length ? `<div class="topics">${p.types.map((t) => `<span class="chip sm">${esc(topicName(t))}</span>`).join('')}</div>` : ''}
+              <h1 class="p-title">${esc(p.headline || 'Untitled')}</h1>
+              <div class="p-by" role="button" tabindex="0" data-act="openUser" data-id="${esc(p.authorId || '')}">${avatar(p.authorImage, p.author, 40)}
+                <span class="who"><b>${esc(handle(p.author))}</b><span>${esc([ago(p.createdAt), words > 40 ? `${Math.max(1, Math.round(words / 200))} min read` : ''].filter(Boolean).join(' · '))}</span></span>${ic('chevron_right', 'muted')}</div>
+              <div class="p-body">${renderBody(p)}</div>
+              <div class="p-stats"><span>${ic('visibility')}${compact(p.views)} views</span>${p.updatedAt && p.createdAt && p.updatedAt - p.createdAt > 60000 ? `<span>${ic('edit')}edited ${esc(ago(p.updatedAt))}</span>` : ''}</div>`;
+            $('.appbar h2', el).textContent = '';
+            actions.hidden = false;
+            renderActions();
+            animate([...body.children], { opacity: [0, 1], y: [12, 0] }, { duration: 0.35, delay: stagger(0.05) });
+          } catch (e) {
+            body.innerHTML = errorHtml(e);
+            body.querySelector('[data-retry]').addEventListener('click', () => { body.innerHTML = skeleton(2); load(); });
+          }
+        }
+        Object.assign(c, {
+          async like(btn) {
+            const p = c.post;
+            if (!p) return;
+            p.liked = !p.liked;
+            p.likes = Math.max(0, p.likes + (p.liked ? 1 : -1));
+            renderActions();
+            if (p.liked) animate($('[data-act="like"] .ms', el), { scale: [0.6, 1.25, 1] }, { duration: 0.35 });
+            try { await api.toggleLike(p.id); } catch (e) {
+              p.liked = !p.liked;
+              p.likes = Math.max(0, p.likes + (p.liked ? 1 : -1));
+              renderActions();
+              toast(e.message, 'error');
+            }
+          },
+          async save() {
+            if (!c.post) return;
+            c.saved = !c.saved;
+            renderActions();
+            try {
+              await api.setSaved(c.post.id, c.saved);
+              toast(c.saved ? 'Saved to your reading list' : 'Removed from saved', c.saved ? 'bookmark_added' : 'bookmark_remove');
+            } catch (e) {
+              c.saved = !c.saved;
+              renderActions();
+              toast(e.message, 'error');
+            }
+          },
+          comments() { if (c.post) openComments(c.post, (n) => { c.post.comments = n; renderActions(); }); },
+          async copyLink() {
+            const url = `https://frontend-xi-umber-45.vercel.app/post/${encodeURIComponent(id)}`;
+            try { await navigator.clipboard.writeText(url); toast('Link copied', 'link'); } catch { toast(url, 'link'); }
+          },
+        });
+        load();
+      },
+    },
+
+    user: {
+      html: () => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Back">${ic('arrow_back')}</button><h2 data-ref="title"></h2></div>
+        <div class="scroll"><div class="pad" data-ref="prof"></div></div>`,
+      mount(el, { id }) { profileView($('[data-ref="prof"]', el), id, false, $('[data-ref="title"]', el)); },
+    },
+
+    list: {
+      html: ({ title }) => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Back">${ic('arrow_back')}</button><h2>${esc(title)}</h2></div>
+        <div class="scroll"><div class="pad"><div data-ref="list"></div></div></div>`,
+      mount(el, { load, ranked, empty }) {
+        pager($('[data-ref="list"]', el), { load, item: (p, i) => (ranked && i < 3 ? miniRow(p, i) : postCard(p)), empty: empty || ['inbox', 'Nothing here yet', 'Check back later.'] });
+      },
+    },
+
+    compose: {
+      html: () => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Close">${ic('close')}</button><h2>New post</h2>
+          <button class="btn primary sm" data-act="publish">Publish</button></div>
+        <div class="scroll"><div class="pad">
+          <input class="title-in" data-ref="headline" maxlength="150" placeholder="Headline" aria-label="Headline">
+          <textarea class="area" data-ref="body" placeholder="Write your post. Leave a blank line between paragraphs. Start a line with ## for a heading or > for a quote." aria-label="Body"></textarea>
+          <p class="count" data-ref="count">0 words</p>
+          <div class="field"><label>Topic</label><div class="topics" data-ref="topics">${skeleton(0)}</div></div>
+          <p class="fine">${ic('public')} This publishes a real post to the live PostFridge app under your account. Text only here; covers and video are added from the phone app.</p>
+        </div></div>`,
+      mount(el) {
+        const c = { topic: null };
+        ctrls.set(el, c);
+        const body = $('[data-ref="body"]', el), count = $('[data-ref="count"]', el), topicsEl = $('[data-ref="topics"]', el);
+        body.addEventListener('input', () => {
+          const n = body.value.trim() ? body.value.trim().split(/\s+/).length : 0;
+          count.textContent = `${n} word${n === 1 ? '' : 's'}`;
+        });
+        loadTopics().then((ts) => {
+          topicsEl.innerHTML = ts.length ? ts.map((t) => `<button class="chip" data-act="pickTopic" data-arg="${esc(t.id)}">${esc(t.name)}</button>`).join('') : '<span class="muted">Topics could not be loaded.</span>';
+        });
+        setTimeout(() => $('[data-ref="headline"]', el)?.focus({ preventScroll: true }), 400);
+        Object.assign(c, {
+          pickTopic(btn) {
+            c.topic = c.topic === btn.dataset.arg ? null : btn.dataset.arg;
+            topicsEl.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b.dataset.arg === c.topic));
+          },
+          async publish(btn) {
+            const headline = $('[data-ref="headline"]', el).value.trim(), text = body.value.trim();
+            if (headline.length < 5) return toast('Give your post a headline.', 'error');
+            if (text.length < 20) return toast('Write a little more before publishing.', 'error');
+            if (!c.topic) return toast('Pick a topic for your post.', 'error');
+            const ok = await dialog({ title: 'Publish this post?', body: `It goes live on PostFridge under ${handle(S.user?.username)} straight away.`, confirm: 'Publish' });
+            if (!ok) return;
+            busy(btn, true);
+            try {
+              const newId = await api.createPost({ headline, bodyHtml: toHtml(text), topics: [c.topic] });
+              toast('Published!', 'celebration');
+              await pop();
+              if (newId) push('post', { id: newId });
+            } catch (e) {
+              busy(btn, false);
+              toast(e.message, 'error');
+            }
+          },
+        });
+      },
+    },
+  };
+
+  /* ---------- boot ---------- */
+  async function boot(el) {
+    const msg = $('[data-ref="msg"]', el);
+    const slow = setTimeout(() => { if (el.isConnected) msg.textContent = 'Waking up the server. This can take up to a minute…'; }, 2500);
+    const minDelay = new Promise((r) => setTimeout(r, 900));
+    loadTopics();
+    let next = 'login';
+    if (api.signedIn) {
+      try {
+        setUser(await api.restoreSession());
+        next = 'shell';
+      } catch (e) {
+        if (api.signedIn) {
+          // Server unreachable while we still hold a session: offer a retry.
+          clearTimeout(slow);
+          await minDelay;
+          if (!el.isConnected) return;
+          msg.innerHTML = `${esc(e.message)}<br><button class="btn ghost sm" style="margin-top:12px" data-retry>${ic('refresh')} Try again</button>`;
+          msg.querySelector('[data-retry]').addEventListener('click', () => setRoot('splash'));
+          return;
+        }
+      }
+    }
+    clearTimeout(slow);
+    await minDelay;
+    if (!el.isConnected || top()?.el !== el) return;
+    if (next === 'shell') enterShell();
+    else setRoot('login');
+  }
+
+  /* ---------- tabs ---------- */
+  let shellEntry = null;
+  const TABS = [
+    { id: 'home' }, { id: 'explore' }, { id: 'alerts' }, { id: 'profile' },
+  ];
+  const Tabs = {
+    home: {
+      html: () => `<div class="appbar"><span class="brand"><img src="assets/logo.jpg" alt=""><b>Postfridge</b></span>
+          <button class="icon-btn" data-act="tab" data-arg="explore" aria-label="Search">${ic('search')}</button>
+          <button class="icon-btn" data-act="tab" data-arg="alerts" aria-label="Notifications">${ic('notifications')}</button></div>
+        <div class="scroll"><div class="pad">
+          ${segHtml([['foryou', 'For You'], ['following', 'Following']], S.homeMode)}
+          <div data-mode="foryou">
+            <div data-ref="writers" style="display:flex;flex-direction:column;gap:10px;margin-bottom:14px">
+              <div class="head-row"><h3>Writers to follow</h3></div>
+              <div class="stories" data-ref="stories">${Array.from({ length: 5 }, () => '<span class="story"><span class="ring"><span class="av" style="--s:58px;border-color:var(--hair)"></span></span><span class="nm">&nbsp;</span></span>').join('')}</div>
+            </div>
+            <div data-ref="feed"></div>
+          </div>
+          <div data-mode="following" hidden>
+            <div class="chips" style="margin-bottom:14px"><button class="chip on" data-act="ff" data-arg="unread">Unread</button><button class="chip" data-act="ff" data-arg="all">All</button></div>
+            <div data-ref="ffeed"></div>
+          </div>
+        </div></div>`,
+      mount(pane, r) {
+        r.filter = 'unread';
+        ctrls.set(pane, {
+          seg(btn) { setHomeMode(btn.dataset.arg); },
+          ff(btn) {
+            r.filter = btn.dataset.arg;
+            pane.querySelectorAll('[data-act="ff"]').forEach((b) => b.classList.toggle('on', b === btn));
+            followingFeed(pane, r);
+          },
+        });
+        pager($('[data-ref="feed"]', pane), {
+          load: (page) => api.homeFeed(page),
+          item: (p) => postCard(p),
+          empty: ['auto_stories', 'Your feed is empty', 'Pick a few topics in the phone app, or follow some writers, and posts will show up here.'],
+          onPage(items, st) {
+            if (!S.firstPost && items[0]) S.firstPost = items[0].id;
+            if (st.all.length === items.length && items[0]) stat({ top: items[0].headline });
+          },
+        });
+        api.suggestions().then((users) => {
+          const box = $('[data-ref="stories"]', pane);
+          if (!users.length) { $('[data-ref="writers"]', pane).hidden = true; return; }
+          box.innerHTML = users.slice(0, 12).map((u) => `<button class="story" data-act="openUser" data-id="${esc(u.accountId)}"><span class="ring new">${avatar(u.avatar, u.username, 58)}</span><span class="nm">${esc(u.displayName || u.username)}</span></button>`).join('');
+          animate([...box.children], { opacity: [0, 1], scale: [0.85, 1] }, { duration: 0.3, delay: stagger(0.04) });
+        }).catch(() => { $('[data-ref="writers"]', pane).hidden = true; });
+        if (S.homeMode === 'following') followingFeed(pane, r);
+      },
+    },
+    explore: {
+      html: () => `<div class="appbar"><h2>Explore</h2></div>
+        <div class="scroll"><div class="pad">
+          <form class="searchbar" data-submit="search" style="margin:0"><span class="input">${ic('search')}<input type="search" data-ref="q" placeholder="Search posts" aria-label="Search posts" enterkeyhint="search"></span></form>
+          <div class="chips" data-ref="topics"></div>
+          <div class="head-row"><h3>Trending now</h3><button data-act="trendingAll">See all</button></div>
+          <div data-ref="trending">${skeleton(2)}</div>
+          <div class="head-row" data-ref="freshHead"><h3>Fresh voices</h3></div>
+          <div data-ref="fresh"></div>
+        </div></div>`,
+      mount(pane) {
+        ctrls.set(pane, {
+          search(form) {
+            const q = $('[data-ref="q"]', pane).value.trim();
+            if (q.length < 2) return toast('Type at least two letters to search', 'search');
+            $('[data-ref="q"]', pane).blur();
+            push('list', { title: `“${q}”`, load: (page) => api.search(q, page), empty: ['search_off', 'No posts found', `Nothing matched “${q}”. Try another word.`] });
+          },
+          trendingAll() {
+            push('list', { title: 'Trending', ranked: true, load: (page) => api.trending(page, false), empty: ['trending_flat', 'Nothing trending yet', 'Check back soon.'] });
+          },
+          topic(btn) {
+            const id = btn.dataset.arg;
+            push('list', { title: topicName(id), load: (page) => api.byTopic(id, page), empty: ['inbox', 'No posts in this topic yet', 'Be the first to write one.'] });
+          },
+        });
+        loadTopics().then((ts) => {
+          const box = $('[data-ref="topics"]', pane);
+          box.innerHTML = ts.map((t) => `<button class="chip" data-act="topic" data-arg="${esc(t.id)}">${esc(t.name)}</button>`).join('');
+        });
+        const tBox = $('[data-ref="trending"]', pane);
+        const loadTrending = () => api.trending(0, true).then(({ items }) => {
+          const top4 = items.slice(0, 4);
+          tBox.innerHTML = top4.length ? top4.map(miniRow).join('') : stateHtml('trending_flat', 'Nothing trending yet', 'Check back soon.');
+          if (top4[0]) stat({ trending: top4[0].headline });
+          animate([...tBox.children], { opacity: [0, 1], x: [-10, 0] }, { duration: 0.3, delay: stagger(0.05) });
+        }).catch((e) => {
+          tBox.innerHTML = errorHtml(e);
+          tBox.querySelector('[data-retry]').addEventListener('click', () => { tBox.innerHTML = skeleton(2); loadTrending(); });
+        });
+        loadTrending();
+        const fBox = $('[data-ref="fresh"]', pane);
+        fBox.innerHTML = skeleton(1);
+        api.freshVoices().then((list) => {
+          if (!list.length) { fBox.remove(); $('[data-ref="freshHead"]', pane).remove(); return; }
+          fBox.innerHTML = list.slice(0, 6).map((v) => `<div class="person" role="button" tabindex="0" data-act="openPost" data-id="${esc(v.post.id)}">${avatar(v.avatar, v.username, 44)}<span class="who"><b>${esc(handle(v.username))}</b><span>${esc(v.post.headline || 'New post')}</span></span>${ic('chevron_right', 'muted')}</div>`).join('');
+        }).catch(() => { fBox.remove(); $('[data-ref="freshHead"]', pane)?.remove(); });
+      },
+    },
+    alerts: {
+      html: () => `<div class="appbar"><h2>Notifications</h2></div><div class="scroll"><div class="pad"><div data-ref="list"></div></div></div>`,
+      mount(pane) {
+        pager($('[data-ref="list"]', pane), {
+          start: null,
+          load: (cursor) => api.notifications(cursor),
+          item: (n) => {
+            const open = n.postId ? `role="button" tabindex="0" data-act="openPost" data-id="${esc(n.postId)}"` : '';
+            return `<div class="person" ${open} style="align-items:flex-start">${avatar(n.authorImage, n.author, 42)}<span class="who" style="gap:2px"><span style="color:var(--ink);white-space:normal"><b>${esc(handle(n.author))}</b> published a new post</span>${n.title ? `<b style="font-family:var(--serif);font-size:16px;white-space:normal">${esc(n.title)}</b>` : ''}<span>${esc(ago(n.createdAt))}</span></span></div>`;
+          },
+          empty: ['notifications_off', 'No notifications yet', 'When someone you follow publishes, it shows up here.'],
+          skeletons: 4,
+        });
+      },
+    },
+    profile: {
+      html: () => `<div class="appbar"><h2>Profile</h2><button class="icon-btn" data-act="signOut" aria-label="Sign out">${ic('logout')}</button></div>
+        <div class="scroll"><div class="pad" data-ref="prof"></div></div>`,
+      mount(pane) {
+        if (S.user) profileView($('[data-ref="prof"]', pane), S.user.accountId, true);
+      },
+    },
+  };
+
+  function followingFeed(pane, r) {
+    pager($('[data-ref="ffeed"]', pane), {
+      start: null,
+      load: (cursor) => api.following(r.filter, cursor),
+      item: (p) => postCard(p, { unread: r.filter === 'unread' }),
+      empty: r.filter === 'unread'
+        ? ['done_all', "You're all caught up", 'No unread posts from the people you follow.']
+        : ['group', 'Nothing here yet', 'Follow some writers and their posts will appear here.'],
+      onPage(items, st) {
+        if (r.filter === 'unread' && st.all.length === items.length) stat({ unread: items.length, more: !st.done && st.next != null });
+      },
+    });
+  }
+
+  function setHomeMode(mode) {
+    S.homeMode = mode;
+    const pane = shellEntry?.el.querySelector('[data-pane="home"]');
+    const r = shellEntry?.state.rendered.home;
+    if (!pane || !r) return;
+    setSeg($('.seg', pane), mode);
+    pane.querySelectorAll('[data-mode]').forEach((m) => { m.hidden = m.dataset.mode !== mode; });
+    const shown = pane.querySelector(`[data-mode="${mode}"]`);
+    animate(shown, { opacity: [0, 1], x: [mode === 'following' ? 16 : -16, 0] }, { duration: 0.25 });
+    if (mode === 'following' && !r.followingLoaded) {
+      r.followingLoaded = true;
+      followingFeed(pane, r);
+    }
+  }
+
+  function switchTab(id, instant = false) {
+    if (!shellEntry) return;
+    const el = shellEntry.el;
+    const prev = S.tab;
+    S.tab = id;
+    el.querySelectorAll('.pane').forEach((p) => { p.hidden = p.dataset.pane !== id; });
+    const pane = el.querySelector(`[data-pane="${id}"]`);
+    const rendered = shellEntry.state.rendered;
+    if (!rendered[id]) {
+      pane.innerHTML = Tabs[id].html();
+      rendered[id] = {};
+      if (id === 'home' && S.homeMode === 'following') rendered[id].followingLoaded = true;
+      Tabs[id].mount(pane, rendered[id]);
+      if (id === 'home' && S.homeMode === 'following') {
+        pane.querySelectorAll('[data-mode]').forEach((m) => { m.hidden = m.dataset.mode !== 'following'; });
+      }
+    }
+    el.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('on', b.dataset.arg === id));
+    if (!instant && prev !== id) {
+      animate(pane, { opacity: [0, 1] }, { duration: 0.22 });
+      animate(pane, { y: [10, 0] }, spring.snappy);
+      const ms = el.querySelector(`.nav-btn[data-arg="${id}"] .ms`);
+      if (ms) animate(ms, { scale: [0.7, 1] }, spring.bouncy);
+    }
+  }
+
+  /* ---------- profile (mine or someone else's) ---------- */
+  function profileView(box, accountId, mine, titleEl) {
+    box.innerHTML = `<div class="prof"><span class="av" style="--s:88px;border-color:var(--hair)"></span><div class="sk" style="width:70%;border:0;padding:0"><i class="h" style="margin:auto"></i><i class="s" style="margin:auto"></i></div></div>${skeleton(2)}`;
+    const c = { following: false };
+    ctrls.set(box, c);
+    async function load() {
+      try {
+        const [p, stats, following] = await Promise.all([
+          api.profile(accountId, 0),
+          api.stats(accountId).catch(() => null),
+          mine ? Promise.resolve(false) : api.isFollowing(accountId).catch(() => false),
+        ]);
+        if (!box.isConnected) return;
+        c.following = following;
+        c.stats = stats;
+        if (titleEl) titleEl.textContent = handle(p.username);
+        const joined = p.joinedAt ? p.joinedAt.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : '–';
+        box.innerHTML = `
+          <div class="prof">
+            ${avatar(p.avatar, p.username, 88)}
+            <h3>${esc(p.displayName || handle(p.username))}</h3>
+            <span class="handle">${esc(handle(p.username))}</span>
+            ${p.about ? `<p class="about">${esc(p.about)}</p>` : ''}
+            ${p.place || safeUrl(p.link) ? `<div class="meta">${p.place ? `<span>${ic('location_on')}${esc(p.place)}</span>` : ''}${safeUrl(p.link) ? `<span>${ic('link')}<a class="link" href="${esc(safeUrl(p.link))}" target="_blank" rel="noopener noreferrer">${esc(safeUrl(p.link).replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a></span>` : ''}</div>` : ''}
+            <div class="stats"><div><b data-ref="followers">${stats ? compact(stats.followers) : '–'}</b><span>Followers</span></div><div><b>${stats ? compact(stats.following) : '–'}</b><span>Following</span></div><div><b style="font-size:17px">${esc(joined)}</b><span>Joined</span></div></div>
+            ${mine ? '' : `<button class="btn ${following ? 'ghost' : 'primary'}" data-act="follow" style="margin-top:6px">${following ? `${ic('check')} Following` : `${ic('person_add')} Follow`}</button>`}
+          </div>
+          ${mine ? segHtml([['posts', 'My posts'], ['saved', 'Saved']], 'posts') : `<div class="head-row"><h3>Posts</h3></div>`}
+          <div data-ref="list"></div>`;
+        animate([...box.children], { opacity: [0, 1], y: [10, 0] }, { duration: 0.3, delay: stagger(0.05) });
+        const list = $('[data-ref="list"]', box);
+        const posts = () => pager(list, {
+          load: (page) => api.profilePosts(accountId, page),
+          initial: { items: p.posts, next: p.posts.length ? 1 : null },
+          item: (x) => postCard(x),
+          empty: mine ? ['edit_note', 'No posts yet', 'Tap the pen to write your first one.'] : ['article', 'No posts yet', `${handle(p.username)} hasn't published anything yet.`],
+        });
+        posts();
+        c.seg = (btn) => {
+          setSeg($('.seg', box), btn.dataset.arg);
+          if (btn.dataset.arg === 'saved') {
+            pager(list, { load: (page) => api.saved(page), item: (x) => postCard(x), empty: ['bookmark', 'Nothing saved yet', 'Tap the bookmark on any post to keep it here.'] });
+          } else posts();
+        };
+      } catch (e) {
+        box.innerHTML = errorHtml(e);
+        box.querySelector('[data-retry]').addEventListener('click', load);
+      }
+    }
+    c.follow = async (btn) => {
+      const on = !c.following;
+      c.following = on;
+      btn.className = `btn ${on ? 'ghost' : 'primary'}`;
+      btn.innerHTML = on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
+      animate(btn, { scale: [0.95, 1] }, spring.bouncy);
+      const f = $('[data-ref="followers"]', box);
+      if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? 1 : -1)); f.textContent = compact(c.stats.followers); }
+      try {
+        await api.setFollowing(accountId, on);
+      } catch (e) {
+        c.following = !on;
+        btn.className = `btn ${!on ? 'ghost' : 'primary'}`;
+        btn.innerHTML = !on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
+        if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? -1 : 1)); f.textContent = compact(c.stats.followers); }
+        toast(e.message, 'error');
+      }
+    };
+    load();
+  }
+
+  /* ---------- comments sheet ---------- */
+  function openComments(post, onCount) {
+    const box = openOverlay('modal-sheet', `<div class="ms-grab"><i></i></div><h3 class="ms-title">Comments</h3>
+      <div class="sheet-scroll"><div data-ref="list"></div></div>
+      <form class="composer" data-submit="sendComment"><span class="input">${avatar(S.user?.avatar, S.user?.username, 28)}<input data-ref="msg" maxlength="1000" placeholder="Add a comment…" aria-label="Comment"></span><button class="send" type="submit" aria-label="Send" disabled>${ic('arrow_upward')}</button></form>`);
+    const cmt = (m) => `<div class="cmt">${avatar(m.authorImage, m.author, 34)}<div class="bubble"><b>${esc(handle(m.author))}</b><span class="when">${esc(ago(m.createdAt))}</span><p>${esc(m.content)}</p></div></div>`;
+    const list = $('[data-ref="list"]', box);
+    pager(list, { load: (page) => api.comments(post.id, page), item: cmt, empty: ['forum', 'No comments yet', 'Start the conversation.'], skeletons: 2 });
+    const input = $('[data-ref="msg"]', box), send = $('.send', box);
+    input.addEventListener('input', () => { send.disabled = !input.value.trim(); });
+    ctrls.set(box, {
+      async sendComment() {
+        const text = input.value.trim();
+        if (!text) return;
+        send.disabled = true;
+        try {
+          const made = await api.addComment(post.id, text);
+          const m = made && made.content ? made : { content: text, author: S.user?.username, authorImage: S.user?.avatar, createdAt: new Date() };
+          if (!m.author) Object.assign(m, { author: S.user?.username, authorImage: S.user?.avatar });
+          if (!m.createdAt) m.createdAt = new Date();
+          const items = list.querySelector('.items');
+          list.querySelector('.pstatus').innerHTML = '';
+          items.insertAdjacentHTML('afterbegin', cmt(m));
+          enter(items.firstElementChild, { y: -10 });
+          input.value = '';
+          onCount(post.comments + 1);
+        } catch (e) {
+          toast(e.message, 'error');
+          send.disabled = false;
+        }
+      },
+    });
+  }
+
+  /* ---------- input: actions, forms, keys ---------- */
+  function dispatch(act, el, e) {
+    for (let n = el; n && n !== app.parentElement; n = n.parentElement) {
+      const c = ctrls.get(n);
+      if (c && typeof c[act] === 'function') return c[act](el, e);
+    }
+    return actions[act]?.(el, e);
+  }
+  const actions = {
+    back: () => pop(),
+    closeOverlay: () => closeOverlay(),
+    tab: (b) => { popAll(); switchTab(b.dataset.arg); },
+    compose: () => push('compose'),
+    openPost(b) {
+      if (!b.dataset.id) return;
+      if (b.dataset.feed) b.classList.add('read');
+      push('post', { id: b.dataset.id, feedId: b.dataset.feed });
+    },
+    openUser(b) {
+      const id = b.dataset.id;
+      if (!id) return;
+      closeOverlay();
+      if (isMe(id)) { popAll(); switchTab('profile'); return; }
+      push('user', { id });
+    },
+    async signOut() {
+      const ok = await dialog({ title: 'Sign out?', body: 'You can sign back in any time with your email.', confirm: 'Sign out', danger: true });
+      if (!ok) return;
+      api.signOut();
+      setUser(null);
+      S.firstPost = null;
+      setRoot('login');
+    },
+  };
+  app.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-act]');
+    if (!el || !app.contains(el)) return;
+    if (el.tagName === 'A') return;
+    e.preventDefault();
+    dispatch(el.dataset.act, el, e);
+  });
+  app.addEventListener('submit', (e) => {
+    const form = e.target.closest('[data-submit]');
+    if (!form) return;
+    e.preventDefault();
+    dispatch(form.dataset.submit, form, e);
+  });
+  app.addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.matches('[role="button"][data-act]')) {
+      e.preventDefault();
+      dispatch(e.target.dataset.act, e.target, e);
+    }
+  });
+  app.addEventListener('pointerdown', () => { S.lastInteract = Date.now(); });
+  // Broken images (expired signed links, deleted files): avatars fall back to
+  // initials, images in a post body collapse, framed images leave their frame.
+  app.addEventListener('error', (e) => {
+    const img = e.target;
+    if (img.tagName !== 'IMG') return;
+    const av = img.closest('.av');
+    if (av) av.textContent = av.dataset.i || '?';
+    else if (img.closest('.p-body')) img.style.display = 'none';
+    else img.style.visibility = 'hidden';
+  }, true);
+  MK.pressable(app);
+
+  /* ---------- status bar clock ---------- */
+  const sb = app.querySelector('.sb-time');
+  const clock = () => { const d = new Date(); sb.textContent = `${d.getHours() % 12 || 12}:${String(d.getMinutes()).padStart(2, '0')}`; };
+  clock();
+  setInterval(clock, 15000);
+
+  function setDark(on) { app.classList.toggle('dark', on); }
+
+  /* ---------- public API for the website ---------- */
+  window.PFApp = {
+    restart() { closeOverlay(); setRoot('splash'); },
+    lastInteract: () => S.lastInteract,
+    setDark,
+    get user() { return S.user; },
+    focusLogin() {
+      if (S.user) { this.show('home'); toast(`You're signed in as ${handle(S.user.username)}`); return; }
+      if (!['login', 'otp'].includes(top()?.name)) setRoot('login');
+      setTimeout(() => $('#lgEmail', top().el)?.focus({ preventScroll: true }), 450);
+    },
+    show(step) {
+      if (step === 'login') return this.focusLogin();
+      if (!S.user) {
+        if (!['login', 'otp', 'splash'].includes(top()?.name)) setRoot('login');
+        toast('Sign in first to see this with your live data', 'lock');
+        return;
+      }
+      closeOverlay();
+      if (!shellEntry) enterShell();
+      popAll();
+      if (step === 'write') { push('compose'); return; }
+      if (step === 'home' || step === 'following' || step === 'post') {
+        switchTab('home');
+        setHomeMode(step === 'following' ? 'following' : 'foryou');
+        if (step === 'post') {
+          if (S.firstPost) push('post', { id: S.firstPost });
+          else toast('The feed is still loading. Try again in a moment.', 'hourglass_top');
+        }
+        return;
+      }
+      switchTab(step);
+    },
+  };
+
+  setRoot('splash');
+})();

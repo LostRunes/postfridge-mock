@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>PostFridge · live app preview</title>
+<meta name="description" content="An interactive preview of the PostFridge app, running against the live PostFridge backend.">
+<link rel="icon" href="assets/logo.jpg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,700;0,800;1,600;1,700&family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@500;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,400..600,0..1,0&display=block">
+<link rel="stylesheet" href="css/site.css">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<header class="topbar">
+  <a class="logo" href="#top" aria-label="PostFridge home">
+    <span class="logo-mark"><img src="assets/logo.jpg" alt=""></span>
+    <span class="wordmark">PostFridge</span>
+  </a>
+  <nav class="toplinks" aria-label="Sections">
+    <a href="#tour">Tour</a>
+    <a href="#upload">Video uploads</a>
+    <a href="#stack">Under the hood</a>
+  </nav>
+  <button class="theme-btn" id="themeBtn" aria-label="Toggle dark mode"><span class="ms">dark_mode</span></button>
+</header>
+
+<main id="top">
+  <div class="paper-bg" aria-hidden="true"></div>
+
+  <div class="stage">
+    <div class="stage-copy">
+      <section class="hero">
+        <p class="hero-eyebrow"><span class="live-dot" id="liveDot"></span><span id="apiStatus">Connecting to the live API…</span></p>
+        <h1 class="hero-title">
+          <span class="ht-line">Fresh writing on</span>
+          <span class="ht-line">everything from</span>
+          <span class="ht-swap" aria-live="polite"><span class="ht-word" id="heroWord">Stories</span></span>
+        </h1>
+        <p class="hero-lead">PostFridge is a home for short articles, stories and video posts. The phone on this page runs the real app against the live PostFridge backend. Sign in with your own account and everything you see is real: the feed, likes, comments, follows and posts.</p>
+        <div class="hero-cta">
+          <button class="cta primary" id="tryBtn" data-press><span class="ms">login</span> Sign in on the phone</button>
+          <a class="cta ghost" href="#tour">Take the tour <span class="ms">south</span></a>
+        </div>
+        <dl class="facts">
+          <div><dt>Topics, live from the API</dt><dd id="factTopics">–</dd></div>
+          <div><dt>Video length</dt><dd>90<small> s</small></dd></div>
+          <div><dt>Upload part size</dt><dd>10<small> MB</small></dd></div>
+          <div><dt>Parts in parallel</dt><dd>5</dd></div>
+        </dl>
+      </section>
+
+      <section class="tour" id="tour" aria-label="App tour">
+        <header class="tour-head">
+          <p class="kicker">Tour</p>
+          <h2>Seven screens, one phone</h2>
+          <p>Scroll and the phone follows along once you're signed in. Nothing is simulated: every list, count and button talks to the same backend as the Android app.</p>
+        </header>
+
+        <article class="step" data-step="login">
+          <span class="step-ic"><span class="ms">key</span></span>
+          <h3>Sign in with a password or a code</h3>
+          <p>Use your PostFridge email and password, or ask for a one-time code by email. The session refreshes itself before the token runs out, so you stay signed in.</p>
+          <button class="step-btn" data-show="login">Show sign in <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="home">
+          <span class="step-ic"><span class="ms">home</span></span>
+          <h3>A feed picked for you</h3>
+          <p>For You is built from the topics you chose. Suggested writers sit across the top like stories. Tap one to open their profile.</p>
+          <button class="step-btn" data-show="home">Show Home <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="following">
+          <span class="step-ic"><span class="ms">group</span></span>
+          <h3>Never miss the people you follow</h3>
+          <p>Following splits into Unread and All. Open an unread post and it's marked as read on the server, so it won't show up again.</p>
+          <button class="step-btn" data-show="following">Show Following <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="explore">
+          <span class="step-ic"><span class="ms">explore</span></span>
+          <h3>Trending, topics and search</h3>
+          <p>Explore opens on the top four trending posts, with the full list one tap away. Browse any of the topics, meet new writers, or search every post.</p>
+          <button class="step-btn" data-show="explore">Show Explore <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="post">
+          <span class="step-ic"><span class="ms">article</span></span>
+          <h3>Read, watch, react</h3>
+          <p>Articles keep their inline images. Video posts play right in the page once the server has processed them. Like, save and comment, and the counts update for everyone.</p>
+          <button class="step-btn" data-show="post">Open a post <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="profile">
+          <span class="step-ic"><span class="ms">person</span></span>
+          <h3>Profiles and follows</h3>
+          <p>See your posts, followers and saved reading list. On someone else's profile, follow them and their new posts land in your Following feed.</p>
+          <button class="step-btn" data-show="profile">Show Profile <span class="ms">arrow_forward</span></button>
+        </article>
+
+        <article class="step" data-step="write">
+          <span class="step-ic"><span class="ms">edit_note</span></span>
+          <h3>Write a post</h3>
+          <p>Give it a headline, write the body and pick a topic. Start a line with ## for a heading or &gt; for a quote. Publishing here posts to the live app, so it asks you to confirm first.</p>
+          <button class="step-btn" data-show="write">Show Write <span class="ms">arrow_forward</span></button>
+        </article>
+      </section>
+    </div>
+
+    <aside class="phone-col" id="demo" aria-label="Interactive app">
+      <div class="phone-controls">
+        <span class="pc-pill" id="whoPill"><span class="ms">person_off</span><span id="whoText">Signed out</span></span>
+        <button class="pc-btn" id="restartBtn" aria-label="Restart the app" title="Restart the app"><span class="ms">restart_alt</span></button>
+      </div>
+
+      <div class="phone-wrap" id="phoneWrap">
+        <div class="callout c1" id="callout1"><span class="ms">trending_up</span><span id="callout1Text">Live data, no dummies</span></div>
+        <div class="callout c2" id="callout2"><span class="ms">mark_email_unread</span><span id="callout2Text">Sign in to see your feed</span></div>
+        <div class="phone" id="phone">
+          <div class="phone-screen">
+            <div class="app" id="app">
+              <div class="statusbar"><span class="sb-time">9:41</span><span class="sb-icons"><span class="ms">signal_cellular_alt</span><span class="ms">wifi</span><span class="batt"></span></span></div>
+              <div class="island"></div>
+              <div class="layers"></div>
+              <div class="overlay" hidden></div>
+              <div class="toast" hidden></div>
+              <div class="home-ind"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      <p class="phone-hint"><span class="ms">bolt</span> Connected to the live PostFridge API · the first request after a quiet spell can take up to a minute</p>
+    </aside>
+  </div>
+
+  <section class="upload" id="upload">
+    <div class="upload-copy">
+      <p class="kicker">Video uploads</p>
+      <h2>Big files, sent in small, steady pieces</h2>
+      <p>A video never passes through the PostFridge server. The app asks the backend to start an upload and gets back a part size, currently <b>10 MB</b>. It splits the file into that many parts, gets a signed link for each one, and sends the parts straight to storage.</p>
+      <p>Parts go up <b>five at a time</b>. Sending every part at once would only fight over the same connection, so the app works through them in rounds of five. When the last part lands, the backend joins them and starts processing the video.</p>
+    </div>
+    <div class="upload-calc">
+      <label for="sizeRange" class="uc-label">A <output id="sizeOut">102 MB</output> video</label>
+      <input type="range" id="sizeRange" min="1" max="300" step="1" value="102">
+      <div class="uc-formula">
+        <span class="uc-box"><b id="ucSize">102</b><small>MB</small></span>
+        <span class="uc-op">÷</span>
+        <span class="uc-box"><b>10</b><small>MB a part</small></span>
+        <span class="uc-op">=</span>
+        <span class="uc-box result"><b id="ucParts">11</b><small>parts</small></span>
+      </div>
+      <div class="uc-parts" id="ucGrid" aria-label="Upload parts grouped into rounds"></div>
+      <div class="uc-foot">
+        <p class="uc-note" id="ucNote">11 parts go up in 3 rounds: 5, then 5, then 1.</p>
+        <button class="uc-play" id="ucPlay" data-press><span class="ms">play_arrow</span> Play upload</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="stack" id="stack">
+    <p class="kicker">Under the hood</p>
+    <h2>What the real app runs on</h2>
+    <div class="stack-grid">
+      <div class="sg-item"><span class="ms">phone_android</span><b>Flutter app</b><p>One codebase for Android and iOS, with Riverpod for state. This page is a web port of the same screens.</p></div>
+      <div class="sg-item"><span class="ms">dns</span><b>Spring Boot API</b><p>Feeds, posts, comments, follows and notifications. The mock calls the same endpoints the app does.</p></div>
+      <div class="sg-item"><span class="ms">cloud_upload</span><b>S3 multipart + FFmpeg</b><p>Videos upload straight to storage in parts, then a worker processes them for playback.</p></div>
+      <div class="sg-item"><span class="ms">verified_user</span><b>Self-refreshing sessions</b><p>Short-lived tokens renew before they expire, and a rejected request is retried once after a refresh.</p></div>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span class="logo-mark sm"><img src="assets/logo.jpg" alt=""></span>
+  <span>PostFridge · interactive preview connected to the live API. Nothing here is dummy data.</span>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/motion@11.11.13/dist/motion.js"></script>
+<script src="js/motion-kit.js"></script>
+<script src="js/api.js"></script>
+<script src="js/app.js"></script>
+<script src="js/site.js"></script>
+</body>
+</html>

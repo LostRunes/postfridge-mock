@@ -1,0 +1,472 @@
+/* PostFridge API client for the web preview.
+   A port of the Flutter app's network layer:
+     lib/core/network/api_client.dart      -> request()
+     lib/core/network/auth_interceptor.dart -> bearer token, proactive refresh, retry once on 401
+     lib/features/* /data/*_repository.dart  -> the PF.api methods below
+   Field names are read the same tolerant way as the app's models. */
+(function () {
+  const BASE = 'https://blogpostbackend-pzgx.onrender.com';
+  const KEY = { access: 'pf.access', refresh: 'pf.refresh', user: 'pf.user', guest: 'pf.guest' };
+
+  class ApiError extends Error {
+    constructor(message, status = 0, data = null) {
+      super(message);
+      this.status = status;
+      this.data = data;
+    }
+  }
+
+  /* ---------- tokens ---------- */
+  const store = {
+    get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+    set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch { /* private mode */ } },
+  };
+  const tokens = {
+    get access() { return store.get(KEY.access); },
+    get refresh() { return store.get(KEY.refresh); },
+    save(access, refresh) {
+      store.set(KEY.access, access);
+      // Keep the previous refresh id if a response leaves it out.
+      if (refresh) store.set(KEY.refresh, refresh);
+    },
+    clear() { [KEY.access, KEY.refresh, KEY.user].forEach((k) => store.set(k, null)); },
+  };
+
+  function jwt(token) {
+    try {
+      const p = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(decodeURIComponent(escape(atob(p.padEnd(Math.ceil(p.length / 4) * 4, '=')))));
+    } catch { return null; }
+  }
+  // Same window as the app: refresh when the token has under 5 minutes left.
+  function expiresSoon(token) {
+    const exp = token && jwt(token)?.exp;
+    return !!exp && exp * 1000 - Date.now() < 5 * 60 * 1000;
+  }
+  // Expired or unreadable. Needed because the backend answers an expired
+  // token with 500 instead of 401 (known backend bug).
+  function isDead(token) {
+    const exp = token && jwt(token)?.exp;
+    return !exp || exp * 1000 <= Date.now();
+  }
+
+  function expire() {
+    tokens.clear();
+    window.dispatchEvent(new CustomEvent('pf-expired'));
+  }
+
+  /* ---------- refresh (shared by concurrent callers) ---------- */
+  let refreshing = null;
+  function refresh(force = false) {
+    if (!force && !expiresSoon(tokens.access)) return Promise.resolve(true);
+    if (!refreshing) refreshing = doRefresh().finally(() => { refreshing = null; });
+    return refreshing;
+  }
+  async function doRefresh() {
+    const refreshId = tokens.refresh;
+    if (!refreshId) return false;
+    let res;
+    try {
+      res = await fetch(`${BASE}/users/refresh-token?refreshId=${encodeURIComponent(refreshId)}`, { headers: { Accept: 'application/json' } });
+    } catch {
+      return false; // offline: keep the session, the request fails normally
+    }
+    if ([400, 401, 403].includes(res.status)) { expire(); return false; }
+    if (!res.ok) return false;
+    const data = await res.json().catch(() => null);
+    const token = data && data.token;
+    if (!token) { expire(); return false; }
+    // Never accept a token for a different account.
+    const before = jwt(tokens.access)?.sub;
+    if (before && jwt(token)?.sub !== before) { expire(); return false; }
+    tokens.save(token, data.refreshToken);
+    return true;
+  }
+
+  /* ---------- the one HTTP entry point ---------- */
+  const messageOf = (d) => {
+    if (d && typeof d === 'object') return d.message || d.error || null;
+    if (typeof d === 'string' && d.length && d.length < 200 && !d.startsWith('<')) return d;
+    return null;
+  };
+
+  async function request(method, path, { query, body, auth = true, noRefresh = false, _retried = false } = {}) {
+    const hadSession = !!tokens.access;
+    if (auth && hadSession && !noRefresh) await refresh();
+    const url = new URL(BASE + path);
+    if (query) for (const [k, v] of Object.entries(query)) if (v != null) url.searchParams.set(k, v);
+    const headers = { Accept: 'application/json' };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const sent = auth ? tokens.access : null;
+    if (sent) headers.Authorization = `Bearer ${sent}`;
+
+    let res;
+    try {
+      res = await fetch(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch {
+      throw new ApiError("Couldn't reach PostFridge. The server may still be waking up, so try again in a moment.");
+    }
+
+    const authFailed = res.status === 401 || (res.status === 500 && sent && isDead(sent));
+    if (authFailed && auth && hadSession && !noRefresh && !_retried) {
+      if (await refresh(true)) return request(method, path, { query, body, auth, noRefresh, _retried: true });
+      if (!tokens.access) throw new ApiError('Your session ended. Please sign in again.', 401);
+    }
+
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    if (!res.ok) throw new ApiError(messageOf(data) || `Request failed (${res.status})`, res.status, data);
+    // Several endpoints answer 200 with {"success": false, "message": ...}.
+    if (data && typeof data === 'object' && data.success === false) throw new ApiError(messageOf(data) || 'Request failed', res.status, data);
+    return data;
+  }
+  const get = (p, o) => request('GET', p, o);
+  const post = (p, body, o = {}) => request('POST', p, { ...o, body });
+  const put = (p, body, o = {}) => request('PUT', p, { ...o, body });
+  const del = (p, o) => request('DELETE', p, o);
+
+  /* ---------- tolerant field readers (same keys as the app's models) ---------- */
+  const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
+  const pick = (o, keys) => {
+    if (!isObj(o)) return null;
+    for (const k of keys) {
+      const v = o[k];
+      if (v != null && v !== '') return String(v);
+    }
+    return null;
+  };
+  const num = (v) => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
+  const strList = (v) => (Array.isArray(v) ? v.filter((x) => x != null).map(String) : v == null || v === '' ? [] : [String(v)]);
+  const bool = (v) => v === true || v === 'true';
+  function parseDate(v) {
+    if (v == null || v === '') return null;
+    if (typeof v === 'number' || /^\d+$/.test(String(v))) {
+      const n = Number(v);
+      return new Date(n < 100000000000 ? n * 1000 : n);
+    }
+    const d = new Date(v);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const objList = (v) => (Array.isArray(v) ? v.filter(isObj) : []);
+
+  /* ---------- models ---------- */
+  function postSummary(j) {
+    const feed = j.feedid ?? j.feedId;
+    return {
+      id: pick(j, ['postId', 'postid', 'id']) || '',
+      headline: j.headline || '',
+      preview: j.bodyPreview || null,
+      thumb: pick(j, ['thumbnaillink', 'thumbnailLink', 'thumbnail']),
+      authorId: pick(j, ['accountid', 'accountId']),
+      author: pick(j, ['publisher', 'username', 'userName']),
+      authorImage: pick(j, ['userImage', 'profilePicLink', 'profilepiclink']),
+      likes: num(j.likeCount),
+      views: num(j.viewCount),
+      comments: num(j.commentCount),
+      createdAt: parseDate(j.createdAt),
+      types: strList(j.postType),
+      feedId: feed == null || feed === '' ? null : Number(feed),
+      isVideo: String(j.mediaType || '').toUpperCase() === 'VIDEO',
+      videoUrl: pick(j, ['videourl', 'videoUrl']),
+      status: pick(j, ['processingstatus', 'processingStatus']),
+      saved: bool(j.saved) || bool(j.isSaved),
+    };
+  }
+  function postItems(data) {
+    const list = Array.isArray(data) ? data : isObj(data) ? data.content || data.data || data.posts || data.items : null;
+    return objList(list).map(postSummary).filter((p) => p.id);
+  }
+  // Spring Page -> page-number cursor.
+  const springPage = (j, page) => {
+    const items = postItems(j);
+    return { items, next: j?.last === true || !items.length ? null : page + 1 };
+  };
+
+  function postDetail(j) {
+    const pics = strList(j.pictureLinks);
+    return {
+      id: pick(j, ['postId', 'postid', 'id']) || '',
+      headline: j.headline || '',
+      body: j.body || '',
+      pictures: pics.length ? pics : j.picturelink ? [String(j.picturelink)] : [],
+      thumb: pick(j, ['thumbnaillink', 'thumbnailLink']),
+      videoUrl: pick(j, ['videoUrl', 'videourl']),
+      status: pick(j, ['processingStatus', 'processingstatus']),
+      createdAt: parseDate(j.createdAt),
+      updatedAt: parseDate(j.lastUpdatedAt),
+      authorId: pick(j, ['accountid', 'accountId']),
+      author: j.publisher || null,
+      authorImage: j.userImage || null,
+      isVideo: String(j.mediaType || '').toUpperCase() === 'VIDEO',
+      views: num(j.viewCount),
+      likes: num(j.likeCount),
+      comments: num(j.commentCount),
+      liked: bool(j.likedByMe) || bool(j.liked),
+      types: strList(j.postType),
+    };
+  }
+
+  function userSummary(j) {
+    return {
+      accountId: pick(j, ['accountId', 'accountid']) || '',
+      username: pick(j, ['userName', 'username']) || '',
+      displayName: j.displayName || null,
+      avatar: pick(j, ['profilePicUrl', 'profileImageUrl', 'profilePicLink', 'profilepiclink', 'userImage']),
+      followers: j.followersCount == null ? null : num(j.followersCount),
+      categories: strList(j.categories),
+    };
+  }
+
+  function sessionUser(j) {
+    return {
+      accountId: pick(j, ['accountId', 'accountid']) || '',
+      username: pick(j, ['userName', 'username']) || '',
+      displayName: j.displayName || null,
+      avatar: pick(j, ['profilePicLink', 'profilepiclink']),
+    };
+  }
+
+  function comment(j) {
+    return {
+      id: pick(j, ['commentId', 'id']) || '',
+      content: pick(j, ['content', 'message', 'commentText']) || '',
+      authorId: pick(j, ['accountId', 'authorId']),
+      author: pick(j, ['userName', 'username']),
+      authorImage: pick(j, ['userImage', 'profilePicLink']),
+      createdAt: parseDate(j.createdAt),
+      replies: num(j.childCommentCount ?? j.replyCount),
+    };
+  }
+
+  function notification(j) {
+    return {
+      type: j.type || 'NEW_POST',
+      createdAt: parseDate(j.createdAt),
+      postId: pick(j, ['postId', 'postid']),
+      author: pick(j, ['authorUsername', 'userName', 'publisher']),
+      title: pick(j, ['postTitle', 'headline']),
+      authorImage: pick(j, ['authorImage', 'userImage', 'profilePicLink']),
+      authorId: pick(j, ['authorId', 'accountId']),
+    };
+  }
+
+  /* ---------- session ---------- */
+  const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+  }));
+
+  function cachedUser() {
+    try { return JSON.parse(store.get(KEY.user)) || null; } catch { return null; }
+  }
+  function viewerId() {
+    const u = cachedUser();
+    if (u?.accountId) return u.accountId;
+    let g = store.get(KEY.guest);
+    if (!g) { g = uuid(); store.set(KEY.guest, g); }
+    return g;
+  }
+
+  // GET /users/user-session: rotates the tokens and returns the signed-in user.
+  async function fetchSession() {
+    const res = await get('/users/user-session');
+    const user = sessionUser(res || {});
+    if (!res?.token || !res?.refreshToken || !user.accountId) throw new ApiError('The session response was incomplete.');
+    const sub = jwt(res.token)?.sub;
+    if (sub && sub !== user.accountId) {
+      expire();
+      throw new ApiError('Session mismatch. Please sign in again.', 401);
+    }
+    tokens.save(res.token, res.refreshToken);
+    store.set(KEY.user, JSON.stringify(user));
+    return user;
+  }
+
+  // Login and signup return only `token`; the rest comes from user-session.
+  async function completeSignIn(res) {
+    const token = pick(res, ['token', 'accessToken']);
+    if (!token) throw new ApiError('Sign-in failed: no token came back.');
+    tokens.save(token, pick(res, ['refreshToken']));
+    try {
+      return await fetchSession();
+    } catch (e) {
+      tokens.clear();
+      throw e;
+    }
+  }
+
+  const normEmail = (e) => String(e || '').trim().toLowerCase();
+
+  const api = {
+    BASE,
+    ApiError,
+    get signedIn() { return !!tokens.access; },
+    cachedUser,
+    viewerId,
+
+    // Wakes the free-tier server; this one endpoint needs no sign-in.
+    async postTypes() {
+      const j = await get('/post/post-type', { auth: false });
+      return objList(j?.types).map((t) => ({ id: String(t.enumName), name: String(t.displayName || t.enumName) }));
+    },
+
+    /* auth */
+    async loginWithPassword(email, password) {
+      try {
+        const res = await post('/users/login', { loginType: 'PASSWORD', email: normEmail(email), password }, { auth: false });
+        return await completeSignIn(res);
+      } catch (e) {
+        if (e.status === 401 || e.status === 403) throw new ApiError('Email or password is incorrect.', e.status);
+        throw e;
+      }
+    },
+    // Step 1 of the code flow. Returns the flow to carry into verify + login.
+    async requestLoginCode(email) {
+      const flow = { email: normEmail(email), requestId: uuid() };
+      const res = await post('/otp/login-otp-request', { email: flow.email, requestId: flow.requestId }, { auth: false });
+      const serverId = pick(res, ['requestId']);
+      if (serverId) flow.requestId = serverId;
+      return flow;
+    },
+    async loginWithCode(flow, code) {
+      await post('/otp/verify-otp', { email: flow.email, requestId: flow.requestId, otp: String(code).trim() }, { auth: false });
+      const res = await post('/users/login', { loginType: 'OTP', email: flow.email, requestId: flow.requestId }, { auth: false });
+      return completeSignIn(res);
+    },
+    restoreSession: fetchSession,
+    signOut() { tokens.clear(); },
+
+    /* feeds */
+    async homeFeed(page) {
+      return springPage(await get('/home/feed', { query: { page } }), page);
+    },
+    async following(filter, cursor) {
+      const j = await get(filter === 'unread' ? '/home/following-feed/unread-post' : '/home/following-feed/all-post', { query: { cursor } });
+      const items = postItems(j);
+      const next = j?.nextCursor;
+      return { items, next: j?.hasMore === true && next != null && items.length ? next : null };
+    },
+    markRead(feedIds) {
+      const ids = feedIds.filter((x) => x != null && !Number.isNaN(x));
+      return ids.length ? post('/home/following-feed/make-it-read', { feedIds: ids }) : Promise.resolve();
+    },
+    async trending(page, overview = false) {
+      const res = await get('/trending/all', { query: { page, explorePageType: overview ? 'OVERVIEW' : 'DETAIL' } });
+      const items = postItems(res);
+      const last = isObj(res) && res.last === true;
+      return { items, next: !items.length || last || overview ? null : page + 1 };
+    },
+    async byTopic(topic, page) {
+      return springPage(await get(`/home/get-post-by-type/${encodeURIComponent(topic)}`, { query: { page, explorePageType: 'DETAIL' } }), page);
+    },
+    async search(keyword, page) {
+      return springPage(await get('/home/search', { query: { keyword, page } }), page);
+    },
+    async freshVoices() {
+      const j = await get('/trending/new-users');
+      return objList(j?.posts).map((p) => ({
+        accountId: String(p.accountId || ''),
+        username: String(p.username || ''),
+        avatar: p.profilePicLink || null,
+        post: postSummary({ ...p, publisher: p.username, userImage: p.profilePicLink }),
+      }));
+    },
+    async suggestions() {
+      const j = await post('/author-suggestions/v2');
+      return objList(j?.content).map(userSummary).filter((u) => u.accountId);
+    },
+
+    /* posts */
+    async getPost(id) {
+      const j = await get(`/post/getpostbypostid/${encodeURIComponent(id)}/${encodeURIComponent(viewerId())}`);
+      if (j?.ispresent === false) throw new ApiError('This post is no longer available.', 404);
+      return postDetail(j || {});
+    },
+    // The backend flips the like on every call.
+    toggleLike(id) {
+      return get('/post/hitlike', { query: { postid: id, userid: viewerId() } });
+    },
+    async isSaved(id) {
+      const j = await get(`/saved/${encodeURIComponent(id)}/status`);
+      return bool(j?.saved);
+    },
+    setSaved(id, on) {
+      return on ? post(`/saved/${encodeURIComponent(id)}`) : del(`/saved/${encodeURIComponent(id)}`);
+    },
+    async saved(page) {
+      const j = await get('/saved', { query: { page } });
+      const items = postItems(j).map((p) => ({ ...p, saved: true }));
+      const more = j?.hasNext === true || j?.last === false;
+      return { items, next: more && items.length ? page + 1 : null };
+    },
+    // Text post, same payload as the app's createPost with no cover image.
+    async createPost({ headline, bodyHtml, topics }) {
+      const j = await post('/post/createpost', { headline, body: bodyHtml, mediaType: 'IMAGE', files: [null], postType: topics });
+      for (const scope of [j, j?.data, j?.post, j?.content]) {
+        const id = pick(scope, ['postId', 'postid', 'id']);
+        if (id) return id;
+      }
+      return null;
+    },
+
+    /* comments (writes never refresh or retry, like the app) */
+    async comments(postId, page) {
+      const j = await get(`/comment/get-all-comment-post/${encodeURIComponent(postId)}/${page}`);
+      const items = objList(j?.content).map(comment);
+      const last = isObj(j) && 'last' in j ? j.last === true : items.length < 10;
+      return { items, next: last || !items.length ? null : page + 1 };
+    },
+    async addComment(postId, content) {
+      const j = await post('/comment/post-comment', { postId, content: content.trim() }, { noRefresh: true });
+      for (const scope of [j?.comment, j?.data, j?.content, j?.item, j]) {
+        if (isObj(scope) && (scope.commentId ?? scope.id) != null) return comment(scope);
+      }
+      return null;
+    },
+
+    /* profiles */
+    async profile(accountId, page = 0) {
+      const j = await get(`/profile/${encodeURIComponent(accountId)}`, { query: { page } });
+      if (j?.data == null) throw new ApiError('This profile does not exist.', 404);
+      const d = isObj(j.data) ? j.data : j;
+      return {
+        accountId,
+        username: pick(d, ['userName', 'username']) || '',
+        displayName: d.displayName || null,
+        about: d.about || null,
+        avatar: pick(d, ['profilepiclink', 'profilePicLink']),
+        joinedAt: parseDate(d.createdAt),
+        link: d.link || null,
+        place: [d.city, d.country].filter(Boolean).join(', ') || null,
+        posts: objList(d.profilePostMetaData).map((p) => postSummary({ ...p, accountid: accountId, publisher: d.userName, userImage: d.profilepiclink })).filter((p) => p.id),
+      };
+    },
+    async profilePosts(accountId, page) {
+      const p = await api.profile(accountId, page);
+      return { items: p.posts, next: p.posts.length ? page + 1 : null };
+    },
+    async stats(accountId) {
+      const j = await get(`/social/${encodeURIComponent(accountId)}/social-stats`);
+      return { followers: num(j?.followersCount), following: num(j?.followingCount) };
+    },
+    async isFollowing(accountId) {
+      const r = await get(`/social/${encodeURIComponent(accountId)}/is-following`);
+      return r === true || String(r) === 'true' || (isObj(r) && r.following === true);
+    },
+    setFollowing(accountId, on) {
+      const p = `/social/${encodeURIComponent(accountId)}/follow`;
+      return on ? post(p) : del(p);
+    },
+
+    /* notifications */
+    async notifications(cursor) {
+      const j = await get('/notification', { query: { cursor } });
+      const items = objList(j?.content).map(notification);
+      const next = j?.nextCursor;
+      return { items, next: j?.hasMore === true && next != null ? next : null };
+    },
+  };
+
+  window.PF = { api };
+})();
