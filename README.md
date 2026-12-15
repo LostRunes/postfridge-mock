@@ -24,7 +24,11 @@ production web frontend).
 
 ### Hosting it online
 
-GitHub Pages only serves static files, so the proxy can't run there, and the backend blocks requests from
+**Vercel (works as is):** import this repo as a new Vercel project and deploy, with no settings or
+environment variables. `api/proxy.js` does the same forwarding as `server.mjs`, and `vercel.json` routes
+`/pf-api/...` and `/pf-config.js` to it, so the backend's CORS rules don't apply.
+
+**GitHub Pages:** GitHub Pages only serves static files, so the proxy can't run there, and the backend blocks requests from
 `https://lostrunes.github.io`. The hosted copy will connect once the backend team adds that origin to
 its CORS allow-list. Until then it shows "The API blocks this website".
 
