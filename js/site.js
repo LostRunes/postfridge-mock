@@ -69,7 +69,26 @@
         animate($('#factTopics'), { scale: [1.3, 1] }, spring.bouncy);
       }
     } catch {
-      if (attempt < 2) return setTimeout(() => connect(attempt + 1), 4000);
+      // Opened as a file: the browser blocks every API call, so say how to open it.
+      if (location.protocol === 'file:') {
+        clearTimeout(slow);
+        dot.className = 'live-dot';
+        status.textContent = 'Run npm start and open http://localhost:3000';
+        return;
+      }
+      // Hosted somewhere without the proxy (e.g. GitHub Pages): the backend's
+      // CORS rules block this origin, so waiting won't help.
+      if (!window.PF_BASE && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
+        clearTimeout(slow);
+        dot.className = 'live-dot';
+        status.textContent = 'The API blocks this website. Run it locally with npm start';
+        return;
+      }
+      // The free server can take about a minute to wake, so keep trying for ~90s.
+      if (attempt < 14) {
+        if (attempt >= 2) status.textContent = 'Waking up the live server, this can take a minute…';
+        return setTimeout(() => connect(attempt + 1), 6000);
+      }
       clearTimeout(slow);
       dot.className = 'live-dot';
       status.textContent = "Can't reach the live API right now";

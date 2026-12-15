@@ -5,7 +5,8 @@
      lib/features/* /data/*_repository.dart  -> the PF.api methods below
    Field names are read the same tolerant way as the app's models. */
 (function () {
-  const BASE = 'https://blogpostbackend-pzgx.onrender.com';
+  // Served by server.mjs: go through its proxy. Otherwise call the backend directly.
+  const BASE = window.PF_BASE || 'https://blogpostbackend-pzgx.onrender.com';
   const KEY = { access: 'pf.access', refresh: 'pf.refresh', user: 'pf.user', guest: 'pf.guest' };
 
   class ApiError extends Error {
@@ -93,7 +94,7 @@
   async function request(method, path, { query, body, auth = true, noRefresh = false, _retried = false } = {}) {
     const hadSession = !!tokens.access;
     if (auth && hadSession && !noRefresh) await refresh();
-    const url = new URL(BASE + path);
+    const url = new URL(BASE + path, location.href);
     if (query) for (const [k, v] of Object.entries(query)) if (v != null) url.searchParams.set(k, v);
     const headers = { Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';

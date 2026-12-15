@@ -13,12 +13,20 @@ Needs Node 18 or newer. No dependencies to install.
 npm start
 ```
 
-Then open **http://localhost:3000**.
+Then open the address it prints, usually **http://localhost:3000** (if that port is busy it picks the
+next free one).
 
-It must be opened on `localhost:3000` (or `localhost:5173`). The backend only accepts browser requests from
-those origins and the production web frontend, so opening `index.html` directly, or serving it on another
-port or domain, gets blocked by CORS. To host it somewhere (GitHub Pages, Vercel...), the backend team
-first needs to add that domain to its CORS allow-list.
+`server.mjs` also forwards API calls: the page calls `/pf-api/...` on the same server, and the server
+passes them on to the backend. That's why it works on any port. Don't open `index.html` by double-clicking
+it, and don't serve the folder with another static server: the page would then call the backend directly,
+and the backend's CORS rules only allow a few origins (`localhost:3000`, `localhost:5173` and the
+production web frontend).
+
+### Hosting it online
+
+GitHub Pages only serves static files, so the proxy can't run there, and the backend blocks requests from
+`https://lostrunes.github.io`. The hosted copy will connect once the backend team adds that origin to
+its CORS allow-list. Until then it shows "The API blocks this website".
 
 The first request can take up to a minute if the free Render server is asleep; the page shows
 "waking the server" while it waits.
