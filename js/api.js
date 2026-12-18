@@ -151,6 +151,27 @@
   }
   const objList = (v) => (Array.isArray(v) ? v.filter(isObj) : []);
 
+  function createdId(j) {
+    for (const scope of [j, j?.data, j?.post, j?.content]) {
+      const id = pick(scope, ['postId', 'postid', 'id']);
+      if (id) return id;
+    }
+    return null;
+  }
+  // PUT a file or slice to a presigned S3 link. S3 only accepts browser
+  // uploads from origins on the bucket's CORS list, so a blocked request is
+  // reported as that rather than as a generic network error.
+  async function s3Put(url, blob, type) {
+    let res;
+    try {
+      res = await fetch(url, { method: 'PUT', body: blob, headers: type ? { 'Content-Type': type } : {} });
+    } catch {
+      throw new ApiError(`Storage refused the upload from ${location.origin}. Uploads work when the preview runs with npm start (localhost:3000); for this address the bucket's CORS list needs ${location.origin}.`);
+    }
+    if (!res.ok) throw new ApiError(`The upload failed (${res.status}). Please try again.`, res.status);
+    return res;
+  }
+
   /* ---------- models ---------- */
   function postSummary(j) {
     const feed = j.feedid ?? j.feedId;
@@ -401,14 +422,68 @@
       const more = j?.hasNext === true || j?.last === false;
       return { items, next: more && items.length ? page + 1 : null };
     },
-    // Text post, same payload as the app's createPost with no cover image.
-    async createPost({ headline, bodyHtml, topics }) {
-      const j = await post('/post/createpost', { headline, body: bodyHtml, mediaType: 'IMAGE', files: [null], postType: topics });
-      for (const scope of [j, j?.data, j?.post, j?.content]) {
-        const id = pick(scope, ['postId', 'postid', 'id']);
-        if (id) return id;
+    // Same payloads as the app's createPost / createVideoPost / updatePost.
+    // files[0] is the cover (or null); inline pictures follow as {{POST_IMAGE_1}}...
+    async createPost({ headline, bodyHtml, topics, cover = null, inline = [] }) {
+      const j = await post('/post/createpost', { headline, body: bodyHtml, mediaType: 'IMAGE', files: [cover, ...inline], postType: topics });
+      return createdId(j);
+    },
+    async createVideoPost({ headline, bodyHtml, topics, videoFileKey, thumbnail }) {
+      const j = await post('/post/createpost', { headline, body: bodyHtml, mediaType: 'VIDEO', videoFileKey, files: [thumbnail], postType: topics });
+      return createdId(j);
+    },
+    updatePost(id, { headline, bodyHtml, topics, video = false }) {
+      return put(`/post/updatepost/${encodeURIComponent(id)}`, { headline, body: bodyHtml, mediaType: video ? 'VIDEO' : 'IMAGE', postType: topics });
+    },
+    deletePost(id) {
+      return del(`/post/deletepost/${encodeURIComponent(id)}`);
+    },
+
+    /* uploads: straight from the browser to S3 with presigned links, like the app */
+    async uploadImage(file) {
+      const t = await get('/files/upload-url');
+      if (!t?.uploadUrl || !t?.fileKey || !t?.token) throw new ApiError('Upload is unavailable right now.');
+      await s3Put(t.uploadUrl, file, file.type || 'image/jpeg');
+      return { fileKey: t.fileKey, token: t.token };
+    },
+    // S3 multipart, max 5 parts in flight (same as the app). Returns the fileKey.
+    async uploadVideo(file, onProgress) {
+      const init = await post('/api/video/initiate', { fileName: file.name || 'video.mp4', contentType: file.type || 'video/mp4', size: file.size });
+      const { fileKey, uploadId } = init || {};
+      const partSize = num(init?.partSize);
+      if (!fileKey || !uploadId || partSize <= 0) throw new ApiError("Couldn't start the video upload.");
+      try {
+        const totalParts = Math.ceil(file.size / partSize);
+        const urls = objList(await post('/api/video/part-urls', { fileKey, uploadId, totalParts }))
+          .map((u) => ({ partNumber: num(u.partNumber), uploadUrl: String(u.uploadUrl) }))
+          .sort((a, b) => a.partNumber - b.partNumber);
+        if (urls.length !== totalParts) throw new ApiError("Couldn't prepare the video upload.");
+        const parts = [];
+        let done = 0;
+        const one = async ({ partNumber, uploadUrl }) => {
+          const start = (partNumber - 1) * partSize;
+          const blob = file.slice(start, Math.min(start + partSize, file.size));
+          const res = await s3Put(uploadUrl, blob);
+          const etag = res.headers.get('ETag');
+          if (!etag) throw new ApiError('The storage service did not confirm the upload.');
+          done += blob.size;
+          onProgress?.(done / file.size);
+          return { partNumber, etag };
+        };
+        for (let i = 0; i < urls.length; i += 5) {
+          // Let every part in the batch finish before failing, so abort never races an upload.
+          const batch = await Promise.allSettled(urls.slice(i, i + 5).map(one));
+          const bad = batch.find((r) => r.status === 'rejected');
+          if (bad) throw bad.reason;
+          parts.push(...batch.map((r) => r.value));
+        }
+        parts.sort((a, b) => a.partNumber - b.partNumber);
+        await post('/api/video/complete', { fileKey, uploadId, parts });
+        return fileKey;
+      } catch (e) {
+        post('/api/video/abort', { fileKey, uploadId }).catch(() => {});
+        throw e;
       }
-      return null;
     },
 
     /* comments (writes never refresh or retry, like the app) */

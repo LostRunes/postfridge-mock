@@ -47,6 +47,18 @@
     if (days < 7) return `${days}d`;
     return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}) });
   }
+  // "16 hours ago", as on the website's cards.
+  function agoLong(d) {
+    if (!d) return '';
+    const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+    const unit = (n, w) => `${n} ${w}${n === 1 ? '' : 's'} ago`;
+    if (s < 60) return 'just now';
+    if (s < 3600) return unit(Math.floor(s / 60), 'minute');
+    if (s < 86400) return unit(Math.floor(s / 3600), 'hour');
+    if (s < 7 * 86400) return unit(Math.floor(s / 86400), 'day');
+    return fullDate(d);
+  }
+  const fullDate = (d) => (d ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : '');
   const handle = (u) => (u ? `@${String(u).replace(/^@/, '')}` : 'a writer');
   const topicName = (id) => S.topics.find((t) => t.id === id)?.name || String(id).toLowerCase().replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
   const textOf = (html) => new DOMParser().parseFromString(String(html || ''), 'text/html').body.textContent.replace(/\s+/g, ' ').trim();
@@ -84,13 +96,72 @@
     if (!/<[a-z][\s\S]*>/i.test(body)) body = body.split(/\n\s*\n/).map((b) => `<p>${esc(b.trim()).replace(/\n/g, '<br>')}</p>`).join('');
     return sanitize(body);
   }
-  // Same conversion as the app's compose screen.
+  // Same conversion as the app's compose screen. The body is plain text with
+  // light markers: **bold**, *italic*, __underline__, [text](https://link),
+  // "- " and "1. " lists, "> " quotes, "## " headings, [image n] pictures.
+  function inlineHtml(raw) {
+    let s = esc(raw);
+    s = s.replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)"<>]+)\)/g, '<a href="$2">$1</a>');
+    s = s.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/__(.+?)__/g, '<u>$1</u>');
+    s = s.replace(/(?<![*\w])\*(?!\s)(.+?)(?<!\s)\*(?![*\w])/g, '<em>$1</em>');
+    return s;
+  }
   function toHtml(text) {
+    const bullet = /^[-•] /, numbered = /^\d+\. /;
     return text.split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean).map((b) => {
-      if (b.startsWith('> ')) return `<blockquote>${esc(b.slice(2))}</blockquote>`;
-      if (b.startsWith('## ')) return `<h2>${esc(b.slice(3))}</h2>`;
-      return `<p>${esc(b).replace(/\n/g, '<br/>')}</p>`;
+      const img = /^\[image (\d+)\]$/.exec(b);
+      if (img) return `<p><img src="{{POST_IMAGE_${img[1]}}}" alt=""></p>`;
+      const lines = b.split('\n');
+      if (lines.every((l) => bullet.test(l))) return `<ul>${lines.map((l) => `<li>${inlineHtml(l.replace(bullet, ''))}</li>`).join('')}</ul>`;
+      if (lines.every((l) => numbered.test(l))) return `<ol>${lines.map((l) => `<li>${inlineHtml(l.replace(numbered, ''))}</li>`).join('')}</ol>`;
+      if (b.startsWith('> ')) return `<blockquote>${lines.map((l) => inlineHtml(l.startsWith('> ') ? l.slice(2) : l)).join('<br/>')}</blockquote>`;
+      if (b.startsWith('## ')) return `<h2>${inlineHtml(b.slice(3))}</h2>`;
+      return `<p>${lines.map(inlineHtml).join('<br/>')}</p>`;
     }).join('');
+  }
+  // The reverse, for editing: a post's HTML back into the marker text above.
+  // Inline pictures come back as [image n] so they survive an edit.
+  function htmlToText(html) {
+    const marked = String(html || '').replace(/\{\{POST_IMAGE_(\d+)\}\}/g, 'https://img.invalid/$1');
+    const root = new DOMParser().parseFromString(`<div>${sanitize(marked)}</div>`, 'text/html').body.firstElementChild;
+    // Keep spaces outside the markers: "<em>word </em>" -> "*word* ".
+    const mark = (m, inner) => {
+      const core = inner.trim();
+      if (!core) return inner;
+      return `${inner.match(/^\s*/)[0]}${m}${core}${m}${inner.match(/\s*$/)[0]}`;
+    };
+    const BLOCK = /^(P|DIV|H[1-6]|UL|OL|LI|BLOCKQUOTE|PRE|FIGURE|SECTION|ARTICLE)$/;
+    const inline = (n) => [...n.childNodes].map((c) => {
+      if (c.nodeType === 3) return c.textContent.replace(/\s+/g, ' ');
+      if (c.nodeType !== 1) return '';
+      const t = c.tagName, inner = inline(c);
+      if (t === 'BR') return '\n';
+      if (t === 'STRONG' || t === 'B') return mark('**', inner);
+      if (t === 'EM' || t === 'I') return mark('*', inner);
+      if (t === 'U') return mark('__', inner);
+      if (t === 'A' && c.getAttribute('href')) return `[${inner}](${c.getAttribute('href').replace(/\)/g, '%29')})`;
+      if (t === 'IMG') { const m = /img\.invalid\/(\d+)/.exec(c.getAttribute('src') || ''); return m ? `\n\n[image ${m[1]}]\n\n` : ''; }
+      // Nested blocks (e.g. <p> inside <div> or <blockquote>) stay separate paragraphs.
+      if (BLOCK.test(t)) return `\n\n${inner}\n\n`;
+      return inner;
+    }).join('');
+    const tidy = (s) => s.split('\n').map((l) => l.trim()).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+    const blocks = [];
+    let run = []; // loose inline nodes at the top level form one paragraph
+    const flush = () => { if (run.length) blocks.push(tidy(inline({ childNodes: run }))); run = []; };
+    for (const c of root.childNodes) {
+      if (c.nodeType === 3 || (c.nodeType === 1 && !BLOCK.test(c.tagName))) { run.push(c); continue; }
+      if (c.nodeType !== 1) continue;
+      flush();
+      const t = c.tagName;
+      if (t === 'UL' || t === 'OL') blocks.push([...c.children].map((li, i) => `${t === 'UL' ? '- ' : `${i + 1}. `}${inline(li).replace(/\s+/g, ' ').trim()}`).join('\n'));
+      else if (t === 'BLOCKQUOTE') blocks.push(tidy(inline(c)).split('\n').filter((l) => l.trim()).map((l) => `> ${l}`).join('\n'));
+      else if (/^H[1-6]$/.test(t)) blocks.push(`## ${inline(c).replace(/\s+/g, ' ').trim()}`);
+      else blocks.push(tidy(inline(c)));
+    }
+    flush();
+    return blocks.filter(Boolean).join('\n\n').replace(/\n{3,}/g, '\n\n');
   }
 
   /* ---------- toast, overlay, dialog ---------- */
@@ -182,17 +253,81 @@
     animate(seg.querySelector('.seg-ind'), { x: [`${from * 100}%`, `${i * 100}%`] }, spring.snappy);
   }
 
-  function postCard(p, { unread = false } = {}) {
+  // Website-style post cards. 'feed': image, time + ⋯, title, author, excerpt,
+  // counts. 'article' (profile lists): ⋯ on the image, date, counts spread out.
+  const cardData = new Map();
+  function postCard(p, { unread = false, style = 'feed' } = {}) {
+    cardData.set(p.id, p);
     const t = safeUrl(p.thumb);
     const play = p.isVideo ? `<span class="play">${ic('play_circle', 'fill')}</span>` : '';
-    const thumb = t ? `<span class="thumb"><img src="${esc(t)}" alt="" loading="lazy">${play}</span>` : p.isVideo ? `<span class="thumb">${play}</span>` : '';
-    const topic = p.types[0] ? `<span class="chip sm">${esc(topicName(p.types[0]))}</span>` : '';
+    const more = `<button class="wc-more" data-act="postMenu" data-id="${esc(p.id)}" aria-label="More options">${ic('more_horiz')}</button>`;
+    const art = style === 'article';
+    const img = t || p.isVideo ? `<span class="wc-img">${t ? `<img src="${esc(t)}" alt="" loading="lazy">` : ''}${play}${art ? more : ''}</span>` : '';
     const preview = p.preview ? textOf(p.preview) : '';
-    return `<div class="card" role="button" tabindex="0" data-act="openPost" data-id="${esc(p.id)}"${unread && p.feedId != null ? ` data-feed="${esc(p.feedId)}"` : ''}>
-      <span class="c-author">${avatar(p.authorImage, p.author, 24)}<b>${esc(handle(p.author))}</b>${p.createdAt ? `<span class="dot"></span><span class="when">${esc(ago(p.createdAt))}</span>` : ''}</span>
-      <span class="c-body"><span class="c-text"><h4>${esc(p.headline || 'Untitled')}</h4>${preview ? `<p>${esc(preview)}</p>` : ''}</span>${thumb}</span>
-      <span class="c-meta"><span>${ic('favorite')}${compact(p.likes)}</span><span>${ic('visibility')}${compact(p.views)}</span><span>${ic('chat_bubble')}${compact(p.comments)}</span>${topic}</span>
-    </div>`;
+    const stat = (i, n, label) => `<span title="${label}">${ic(i)}${compact(n)}</span>`;
+    const stats = `<span class="wc-stats">${stat('favorite', p.likes, 'Likes')}${stat('chat_bubble', p.comments, 'Comments')}${stat('visibility', p.views, 'Views')}</span>`;
+    const open = `role="button" tabindex="0" data-act="openPost" data-id="${esc(p.id)}"${unread && p.feedId != null ? ` data-feed="${esc(p.feedId)}"` : ''}`;
+    const title = `<h4>${esc(p.headline || 'Untitled')}</h4>`;
+    const excerpt = preview ? `<p>${esc(preview)}</p>` : '';
+    if (art) {
+      return `<div class="wcard article" ${open}>${img}<span class="wc-body">
+        <span class="wc-head">${title}${img ? '' : more}</span>${excerpt}
+        ${p.createdAt ? `<span class="wc-time">${ic('schedule')}${esc(fullDate(p.createdAt))}</span>` : ''}${stats}</span></div>`;
+    }
+    return `<div class="wcard" ${open}>${img}<span class="wc-body">
+      <span class="wc-top"><span class="wc-time">${p.createdAt ? `${ic('schedule')}${esc(agoLong(p.createdAt))}` : ''}</span>${more}</span>
+      ${title}<span class="wc-author"${p.authorId ? ` data-act="openUser" data-id="${esc(p.authorId)}"` : ''}>${avatar(p.authorImage, p.author, 22)}<span>${esc(handle(p.author))}</span></span>
+      ${excerpt}${stats}</span></div>`;
+  }
+
+  // The ⋯ menu on a card: Edit (own posts), Save, Share, Delete (own posts).
+  async function postMenu(btn) {
+    const p = cardData.get(btn.dataset.id);
+    if (!p) return;
+    const mine = isMe(p.authorId);
+    const items = [mine && ['edit', 'edit', 'Edit'], ['save', 'bookmark', 'Save'], ['share', 'share', 'Share'], mine && ['delete', 'delete', 'Delete']].filter(Boolean);
+    const box = openOverlay('pmenu', items.map(([a, i, l]) => `<button class="pm-item${a === 'delete' ? ' danger' : ''}" data-pm="${a}">${ic(i)}<span>${l}</span></button>`).join(''));
+    // Sit under the button, inside the (scaled) phone; flip above if needed.
+    const scale = overlay.getBoundingClientRect().width / overlay.offsetWidth || 1;
+    const o = overlay.getBoundingClientRect(), r = btn.getBoundingClientRect();
+    const right = Math.max(8, (o.right - r.right) / scale);
+    let top = (r.bottom - o.top) / scale + 6;
+    if (top + box.offsetHeight > overlay.offsetHeight - 12) top = (r.top - o.top) / scale - box.offsetHeight - 6;
+    Object.assign(box.style, { top: `${Math.max(8, top)}px`, right: `${right}px` });
+    let saved = p.saved === true;
+    const saveBtn = box.querySelector('[data-pm="save"]');
+    const paintSave = () => { saveBtn.innerHTML = `${ic(saved ? 'bookmark_remove' : 'bookmark')}<span>${saved ? 'Unsave' : 'Save'}</span>`; };
+    paintSave();
+    api.isSaved(p.id).then((on) => { saved = on; if (saveBtn.isConnected) paintSave(); }).catch(() => {});
+    box.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-pm]');
+      if (!b) return;
+      const act = b.dataset.pm;
+      await closeOverlay();
+      if (act === 'edit') push('compose', { editId: p.id });
+      else if (act === 'share') {
+        const url = `https://frontend-xi-umber-45.vercel.app/post/${encodeURIComponent(p.id)}`;
+        try { await navigator.clipboard.writeText(url); toast('Link copied', 'link'); } catch { toast(url, 'link'); }
+      } else if (act === 'save') {
+        try {
+          await api.setSaved(p.id, !saved);
+          p.saved = !saved;
+          toast(saved ? 'Removed from saved' : 'Saved', saved ? 'bookmark_remove' : 'bookmark_added');
+        } catch (err) { toast(err.message, 'error'); }
+      } else if (act === 'delete') {
+        const ok = await dialog({ title: 'Delete this post?', body: "It's removed from PostFridge for everyone. This can't be undone.", confirm: 'Delete', danger: true });
+        if (!ok) return;
+        try {
+          await api.deletePost(p.id);
+          cardData.delete(p.id);
+          for (const card of app.querySelectorAll(`.wcard[data-id="${CSS.escape(p.id)}"]`)) {
+            await animate(card, { opacity: 0, scale: 0.96 }, { duration: 0.18 });
+            card.remove();
+          }
+          toast('Post deleted', 'delete');
+        } catch (err) { toast(err.message, 'error'); }
+      }
+    });
   }
   function miniRow(p, i) {
     const t = safeUrl(p.thumb);
@@ -602,52 +737,331 @@
       },
     },
 
+    // Create Post, laid out like the website: two steps (write, then pick a
+    // category), Post/Video, title, thumbnail, and a body with a toolbar.
+    // With { editId } it edits an existing post: only the body can change.
     compose: {
-      html: () => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Close">${ic('close')}</button><h2>New post</h2>
-          <button class="btn primary sm" data-act="publish">Publish</button></div>
-        <div class="scroll"><div class="pad">
-          <input class="title-in" data-ref="headline" maxlength="150" placeholder="Headline" aria-label="Headline">
-          <textarea class="area" data-ref="body" placeholder="Write your post. Leave a blank line between paragraphs. Start a line with ## for a heading or > for a quote." aria-label="Body"></textarea>
-          <p class="count" data-ref="count">0 words</p>
-          <div class="field"><label>Topic</label><div class="topics" data-ref="topics">${skeleton(0)}</div></div>
-          <p class="fine">${ic('public')} This publishes a real post to the live PostFridge app under your account. Text only here; covers and video are added from the phone app.</p>
-        </div></div>`,
-      mount(el) {
-        const c = { topic: null };
+      html: () => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Close">${ic('close')}</button><h2></h2></div>
+        <div class="scroll"><div class="pad"><div class="cp" data-ref="cp">${skeleton(1)}</div></div></div>
+        <div class="cp-bar" data-ref="bar" hidden>
+          <button class="btn ghost sm" data-act="cpBack" data-ref="backBtn" hidden>Back</button>
+          <button class="btn primary" data-act="cpNext" data-ref="nextBtn">Next: Select Category</button>
+        </div>`,
+      mount(el, { editId } = {}) {
+        const c = { step: 0, video: false, topic: null, cover: null, videoFile: null, inline: [], edit: null, busy: false };
         ctrls.set(el, c);
-        const body = $('[data-ref="body"]', el), count = $('[data-ref="count"]', el), topicsEl = $('[data-ref="topics"]', el);
-        body.addEventListener('input', () => {
-          const n = body.value.trim() ? body.value.trim().split(/\s+/).length : 0;
-          count.textContent = `${n} word${n === 1 ? '' : 's'}`;
-        });
-        loadTopics().then((ts) => {
-          topicsEl.innerHTML = ts.length ? ts.map((t) => `<button class="chip" data-act="pickTopic" data-arg="${esc(t.id)}">${esc(t.name)}</button>`).join('') : '<span class="muted">Topics could not be loaded.</span>';
-        });
-        setTimeout(() => $('[data-ref="headline"]', el)?.focus({ preventScroll: true }), 400);
+        const cp = $('[data-ref="cp"]', el), bar = $('[data-ref="bar"]', el);
+        const nextBtn = $('[data-ref="nextBtn"]', el), backBtn = $('[data-ref="backBtn"]', el);
+        const TITLE_MAX = 120, THUMB_MAX = 5 * 1024 * 1024, VIDEO_MAX_S = 90;
+        const tool = (act, icon, label) => `<button type="button" class="cp-tool" data-act="fmt" data-arg="${act}" aria-label="${label}" title="${label}">${ic(icon)}</button>`;
+        const coverEmpty = () => `${ic('add_photo_alternate')}<b>Upload Thumbnail</b><small class="accent">16:9 ratio (e.g. 1280 × 720)</small><small>JPG, PNG, WebP, HEIC • Max 5 MB</small>`;
+        const videoEmpty = () => `${ic('videocam')}<b>Upload Video</b><small>Up to 90 seconds</small><small>MP4, MOV, WebM</small>`;
+        const thumbLabel = (video) => (video ? 'Thumbnail <i>*</i>' : `Thumbnail <span class="opt">(Optional)</span> <span class="cp-info" title="Shown on the feed card and at the top of your post.">${ic('info')}</span>`);
+
+        function render() {
+          const edit = c.edit;
+          cp.innerHTML = `
+            <h2 class="cp-title">${edit ? 'Edit Post' : 'Create Post'}</h2>
+            <p class="cp-sub">${edit ? 'Only the body can be edited. The title and category stay as published.' : 'Share your thoughts, stories, and ideas with the Postfridge community.'}</p>
+            ${edit ? '' : `<div class="cp-steps">
+              <span class="cp-step on" data-act="cpBack"><i>1</i><small>Create Post</small></span><span class="cp-line"></span>
+              <span class="cp-step"><i>2</i><small>Select Category</small></span></div>`}
+            <div data-step="0">
+              ${edit ? '' : `<div class="cp-toggle"><button type="button" class="on" data-act="cpMode" data-arg="post">${ic('description')}Post</button><button type="button" data-act="cpMode" data-arg="video">${ic('play_arrow')}Video</button></div>`}
+              <div class="cp-field" data-ref="vfield" hidden>
+                <label>Video <i>*</i></label>
+                <button type="button" class="cp-drop" data-act="cpPickVideo" data-ref="vdrop">${videoEmpty()}</button>
+                <input type="file" accept="video/*" data-ref="vfile" hidden>
+              </div>
+              <div class="cp-field">
+                <label>Title <i>*</i></label>
+                ${edit ? `<div class="cp-locked"><span>${esc(edit.headline)}</span>${ic('lock')}</div>`
+                  : `<input class="cp-in" data-ref="headline" maxlength="${TITLE_MAX}" placeholder="Write a compelling title…" aria-label="Title"><span class="cp-count" data-ref="tcount">0 / ${TITLE_MAX}</span>`}
+              </div>
+              ${edit ? '' : `<div class="cp-field">
+                <label data-ref="thumbLabel">${thumbLabel(false)}</label>
+                <button type="button" class="cp-drop" data-act="cpPickCover" data-ref="cdrop">${coverEmpty()}</button>
+                <input type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" data-ref="cfile" hidden>
+              </div>`}
+              <div class="cp-field">
+                <label data-ref="bodyLabel">Body <i>*</i></label>
+                <div class="cp-editor">
+                  <div class="cp-tools">${tool('bold', 'format_bold', 'Bold')}${tool('italic', 'format_italic', 'Italic')}${tool('underline', 'format_underlined', 'Underline')}${tool('ul', 'format_list_bulleted', 'Bulleted list')}${tool('ol', 'format_list_numbered', 'Numbered list')}${tool('quote', 'format_quote', 'Quote')}${tool('link', 'link', 'Link')}${tool('undo', 'undo', 'Undo')}${tool('redo', 'redo', 'Redo')}${edit ? '' : tool('image', 'image', 'Insert image')}</div>
+                  <textarea data-ref="body" placeholder="Write your story…" aria-label="Body"></textarea>
+                </div>
+                <span class="cp-count" data-ref="wcount">0 words</span>
+                <input type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif" data-ref="ifile" hidden>
+              </div>
+            </div>
+            <div data-step="1" hidden>
+              <div class="cp-field">
+                <label>Category <i>*</i></label>
+                <p class="cp-hint">Pick the one category that fits your post best.</p>
+                <div class="topics" data-ref="topics">${skeleton(0)}</div>
+              </div>
+              <div class="cp-recap"><small data-ref="rkind">POST</small><b data-ref="rtitle"></b></div>
+            </div>`;
+          bar.hidden = false;
+          nextBtn.textContent = edit ? 'Save changes' : 'Next: Select Category';
+          const body = $('[data-ref="body"]', cp), wcount = $('[data-ref="wcount"]', cp);
+          const words = () => {
+            const n = body.value.trim() ? body.value.trim().split(/\s+/).length : 0;
+            wcount.textContent = `${n} word${n === 1 ? '' : 's'}`;
+          };
+          body.addEventListener('input', words);
+          if (edit) { body.value = htmlToText(edit.body); words(); }
+          const head = $('[data-ref="headline"]', cp);
+          if (head) {
+            head.addEventListener('input', () => { $('[data-ref="tcount"]', cp).textContent = `${[...head.value].length} / ${TITLE_MAX}`; });
+            setTimeout(() => head.isConnected && head.focus({ preventScroll: true }), 400);
+          }
+          $('[data-ref="cfile"]', cp)?.addEventListener('change', (e) => setCover(e.target.files[0]));
+          $('[data-ref="vfile"]', cp)?.addEventListener('change', (e) => setVideo(e.target.files[0]));
+          $('[data-ref="ifile"]', cp)?.addEventListener('change', (e) => { addInline(e.target.files[0]); e.target.value = ''; });
+          if (!edit) {
+            loadTopics().then((ts) => {
+              const box = $('[data-ref="topics"]', cp);
+              if (!box) return;
+              box.innerHTML = ts.length ? ts.map((t) => `<button type="button" class="chip" data-act="pickTopic" data-arg="${esc(t.id)}">${esc(t.name)}</button>`).join('') : '<span class="muted">Topics could not be loaded.</span>';
+            });
+          }
+        }
+
+        const imageOk = (f) => !!f && (/^image\/(jpeg|png|webp|heic|heif)$/i.test(f.type || '') || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name || ''));
+        function setCover(f) {
+          if (!f) return;
+          if (!imageOk(f)) return toast('Use a JPG, PNG, WebP or HEIC image.', 'error');
+          if (f.size > THUMB_MAX) return toast('Thumbnail must be 5 MB or smaller.', 'error');
+          c.cover = f;
+          const drop = $('[data-ref="cdrop"]', cp);
+          drop.classList.add('has');
+          drop.innerHTML = `<img src="${URL.createObjectURL(f)}" alt=""><span class="cp-x" data-act="cpClearCover" role="button" aria-label="Remove thumbnail">${ic('close')}</span>`;
+        }
+        function setVideo(f) {
+          if (!f) return;
+          const v = document.createElement('video');
+          v.preload = 'metadata';
+          v.onloadedmetadata = () => {
+            URL.revokeObjectURL(v.src);
+            if (v.duration > VIDEO_MAX_S + 2) { $('[data-ref="vfile"]', cp).value = ''; return toast('Please choose a clip 90 seconds or shorter.', 'error'); }
+            c.videoFile = f;
+            const s = Math.round(v.duration);
+            const drop = $('[data-ref="vdrop"]', cp);
+            drop.classList.add('picked');
+            drop.innerHTML = `${ic('movie')}<b>${esc(f.name)}</b><small>${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} • ${(f.size / 1048576).toFixed(1)} MB</small><span class="cp-x" data-act="cpClearVideo" role="button" aria-label="Remove video">${ic('close')}</span>`;
+          };
+          v.onerror = () => { $('[data-ref="vfile"]', cp).value = ''; toast("That file couldn't be read as a video.", 'error'); };
+          v.src = URL.createObjectURL(f);
+        }
+        function addInline(f) {
+          if (!f) return;
+          if (!imageOk(f)) return toast('Use a JPG, PNG, WebP or HEIC image.', 'error');
+          if (f.size > THUMB_MAX) return toast('Images must be 5 MB or smaller.', 'error');
+          c.inline.push(f);
+          const ta = $('[data-ref="body"]', cp);
+          insert(ta, ta.selectionStart, ta.selectionEnd, `\n\n[image ${c.inline.length}]\n\n`);
+        }
+        // Edit the textarea through insertText so the browser's undo keeps working.
+        function insert(ta, start, end, text, selStart, selEnd) {
+          ta.focus();
+          ta.setSelectionRange(start, end);
+          if (!document.execCommand('insertText', false, text)) {
+            ta.setRangeText(text, start, end, 'end');
+            ta.dispatchEvent(new Event('input'));
+          }
+          if (selStart != null) ta.setSelectionRange(selStart, selEnd ?? selStart);
+        }
+        function wrap(ta, left, right = left) {
+          const { selectionStart: s, selectionEnd: e, value } = ta;
+          const inner = value.slice(s, e);
+          insert(ta, s, e, `${left}${inner}${right}`, s + left.length, s + left.length + inner.length);
+        }
+        const escRe = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        function prefixLines(ta, prefix, numbered = false) {
+          const { selectionStart: s, selectionEnd: e, value } = ta;
+          const ls = value.lastIndexOf('\n', s - 1) + 1;
+          let le = value.indexOf('\n', e);
+          if (le < 0) le = value.length;
+          const lines = value.slice(ls, le).split('\n');
+          const pat = numbered ? /^\d+\. / : new RegExp(`^${escRe(prefix)}`);
+          const remove = lines.every((l) => pat.test(l));
+          const out = lines.map((l, i) => (remove ? l.replace(pat, '') : `${numbered ? `${i + 1}. ` : prefix}${l}`)).join('\n');
+          insert(ta, ls, le, out, ls + out.length);
+        }
+        function askLink() {
+          return new Promise((resolve) => {
+            const box = openOverlay('dialog', `<h3>Add a link</h3><input class="cp-in" type="url" value="https://" aria-label="Link address">
+              <div class="dialog-actions"><button class="btn text sm" data-dlg="0">Cancel</button><button class="btn primary sm" data-dlg="1">Add</button></div>`);
+            const input = box.querySelector('input');
+            setTimeout(() => input.focus(), 50);
+            overlay._onClose = () => resolve(null);
+            const done = (ok) => { overlay._onClose = null; resolve(ok ? input.value.trim() : null); closeOverlay(); };
+            box.addEventListener('click', (e) => { const b = e.target.closest('[data-dlg]'); if (b) done(b.dataset.dlg === '1'); });
+            input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); done(true); } });
+          });
+        }
+        function setStep(n) {
+          c.step = n;
+          cp.querySelectorAll('[data-step]').forEach((s) => { s.hidden = Number(s.dataset.step) !== n; });
+          const steps = cp.querySelectorAll('.cp-step');
+          steps[0]?.classList.toggle('done', n > 0);
+          steps[1]?.classList.toggle('on', n === 1);
+          $('.cp-line', cp)?.classList.toggle('on', n > 0);
+          backBtn.hidden = n === 0;
+          nextBtn.textContent = n === 0 ? 'Next: Select Category' : 'Publish';
+          if (n === 1) {
+            $('[data-ref="rkind"]', cp).textContent = c.video ? 'VIDEO POST' : 'POST';
+            $('[data-ref="rtitle"]', cp).textContent = $('[data-ref="headline"]', cp).value.trim();
+          }
+          $('.scroll', el).scrollTo({ top: 0, behavior: 'smooth' });
+        }
+        const progress = (t) => { if (c.busy) nextBtn.textContent = t; };
+        function setBusy(on) {
+          c.busy = on;
+          nextBtn.disabled = on;
+          backBtn.disabled = on;
+          nextBtn.classList.toggle('busy', on);
+        }
+
+        async function publish() {
+          const headline = $('[data-ref="headline"]', cp).value.trim();
+          let text = $('[data-ref="body"]', cp).value.trim();
+          // Video posts carry no inline images: drop any [image n] left over from Post mode.
+          if (c.video) text = text.replace(/\[image \d+\]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+          if (!c.topic) return toast('Pick a category for your post.', 'error');
+          const ok = await dialog({ title: 'Publish this post?', body: `It goes live on PostFridge under ${handle(S.user?.username)} straight away.`, confirm: 'Publish' });
+          if (!ok) return;
+          setBusy(true);
+          try {
+            let id;
+            if (c.video) {
+              progress('Uploading thumbnail…');
+              const thumbnail = await api.uploadImage(c.cover);
+              progress('Uploading video… 0%');
+              const key = await api.uploadVideo(c.videoFile, (f) => progress(`Uploading video… ${Math.round(f * 100)}%`));
+              progress('Publishing…');
+              id = await api.createVideoPost({ headline, bodyHtml: toHtml(text), topics: [c.topic], videoFileKey: key, thumbnail });
+            } else {
+              let cover = null;
+              if (c.cover) { progress('Uploading thumbnail…'); cover = await api.uploadImage(c.cover); }
+              const inline = [];
+              for (let i = 0; i < c.inline.length; i++) {
+                progress(`Uploading image ${i + 1} of ${c.inline.length}…`);
+                inline.push(await api.uploadImage(c.inline[i]));
+              }
+              progress('Publishing…');
+              id = await api.createPost({ headline, bodyHtml: toHtml(text), topics: [c.topic], cover, inline });
+            }
+            toast('Published!', 'celebration');
+            c.busy = false;
+            if (!el.isConnected) return;
+            await pop();
+            if (id) push('post', { id });
+          } catch (e) {
+            setBusy(false);
+            nextBtn.textContent = 'Publish';
+            toast(e.message, 'error');
+          }
+        }
+        async function saveEdit() {
+          const text = $('[data-ref="body"]', cp).value.trim();
+          if (text.length < 20) return toast('Write a little more before saving.', 'error');
+          setBusy(true);
+          progress('Saving…');
+          try {
+            await api.updatePost(c.edit.id, { headline: c.edit.headline, bodyHtml: toHtml(text), topics: c.edit.types, video: c.edit.isVideo });
+            toast('Post updated');
+            c.busy = false;
+            if (el.isConnected) await pop();
+          } catch (e) {
+            setBusy(false);
+            nextBtn.textContent = 'Save changes';
+            toast(e.message, 'error');
+          }
+        }
+
         Object.assign(c, {
-          pickTopic(btn) {
-            c.topic = c.topic === btn.dataset.arg ? null : btn.dataset.arg;
-            topicsEl.querySelectorAll('.chip').forEach((b) => b.classList.toggle('on', b.dataset.arg === c.topic));
+          // Close is blocked while an upload or save is running.
+          back() { if (!c.busy) pop(); },
+          cpMode(btn) {
+            if (c.busy) return;
+            c.video = btn.dataset.arg === 'video';
+            cp.querySelectorAll('.cp-toggle button').forEach((b) => b.classList.toggle('on', b === btn));
+            $('[data-ref="vfield"]', cp).hidden = !c.video;
+            $('[data-ref="thumbLabel"]', cp).innerHTML = thumbLabel(c.video);
+            $('[data-ref="bodyLabel"]', cp).innerHTML = c.video ? 'Caption <span class="opt">(Optional)</span>' : 'Body <i>*</i>';
+            $('[data-ref="body"]', cp).placeholder = c.video ? 'Say something about your video…' : 'Write your story…';
+            const img = cp.querySelector('.cp-tool[data-arg="image"]');
+            if (img) img.hidden = c.video;
           },
-          async publish(btn) {
-            const headline = $('[data-ref="headline"]', el).value.trim(), text = body.value.trim();
-            if (headline.length < 5) return toast('Give your post a headline.', 'error');
-            if (text.length < 20) return toast('Write a little more before publishing.', 'error');
-            if (!c.topic) return toast('Pick a topic for your post.', 'error');
-            const ok = await dialog({ title: 'Publish this post?', body: `It goes live on PostFridge under ${handle(S.user?.username)} straight away.`, confirm: 'Publish' });
-            if (!ok) return;
-            busy(btn, true);
-            try {
-              const newId = await api.createPost({ headline, bodyHtml: toHtml(text), topics: [c.topic] });
-              toast('Published!', 'celebration');
-              await pop();
-              if (newId) push('post', { id: newId });
-            } catch (e) {
-              busy(btn, false);
-              toast(e.message, 'error');
+          cpPickCover() { if (!c.busy && !c.cover) $('[data-ref="cfile"]', cp).click(); },
+          cpPickVideo() { if (!c.busy && !c.videoFile) $('[data-ref="vfile"]', cp).click(); },
+          cpClearCover() {
+            if (c.busy) return;
+            c.cover = null;
+            $('[data-ref="cfile"]', cp).value = '';
+            const d = $('[data-ref="cdrop"]', cp);
+            d.classList.remove('has');
+            d.innerHTML = coverEmpty();
+          },
+          cpClearVideo() {
+            if (c.busy) return;
+            c.videoFile = null;
+            $('[data-ref="vfile"]', cp).value = '';
+            const d = $('[data-ref="vdrop"]', cp);
+            d.classList.remove('picked');
+            d.innerHTML = videoEmpty();
+          },
+          async fmt(btn) {
+            if (c.busy) return;
+            const ta = $('[data-ref="body"]', cp);
+            const a = btn.dataset.arg;
+            if (a === 'bold') wrap(ta, '**');
+            else if (a === 'italic') wrap(ta, '*');
+            else if (a === 'underline') wrap(ta, '__');
+            else if (a === 'ul') prefixLines(ta, '- ');
+            else if (a === 'ol') prefixLines(ta, '', true);
+            else if (a === 'quote') prefixLines(ta, '> ');
+            else if (a === 'undo' || a === 'redo') { ta.focus(); document.execCommand(a); }
+            else if (a === 'image') $('[data-ref="ifile"]', cp).click();
+            else if (a === 'link') {
+              const { selectionStart: s, selectionEnd: e } = ta;
+              const url = await askLink();
+              if (!url) return;
+              if (!/^https?:\/\/\S+$/i.test(url)) return toast('Links must start with http:// or https://', 'error');
+              const label = ta.value.slice(s, e) || url;
+              const md = `[${label}](${url.replace(/\)/g, '%29')})`;
+              insert(ta, s, e, md, s + md.length);
             }
           },
+          pickTopic(btn) {
+            if (c.busy) return;
+            c.topic = c.topic === btn.dataset.arg ? null : btn.dataset.arg;
+            cp.querySelectorAll('.topics .chip').forEach((b) => b.classList.toggle('on', b.dataset.arg === c.topic));
+          },
+          cpBack() { if (!c.busy && !c.edit && c.step === 1) setStep(0); },
+          cpNext() {
+            if (c.busy) return;
+            if (c.edit) return saveEdit();
+            if (c.step === 1) return publish();
+            const headline = $('[data-ref="headline"]', cp).value.trim(), text = $('[data-ref="body"]', cp).value.trim();
+            if (headline.length < 5) return toast('Give your post a title (at least 5 characters).', 'error');
+            if (c.video) {
+              if (!c.videoFile) return toast('Add a video to post.', 'error');
+              if (!c.cover) return toast('Add a thumbnail image for your video.', 'error');
+            } else if (text.length < 20) return toast('Write a little more before publishing.', 'error');
+            document.activeElement?.blur?.();
+            setStep(1);
+          },
         });
+
+        if (!editId) { render(); return; }
+        api.getPost(editId).then((post) => {
+          if (!el.isConnected) return;
+          if (!isMe(post.authorId)) throw new Error('You can only edit your own posts.');
+          c.edit = post;
+          render();
+        }).catch((e) => { cp.innerHTML = errorHtml(e); });
       },
     },
   };
@@ -885,7 +1299,7 @@
             ${avatar(p.avatar, p.username, 96)}
             <h3>${esc(handle(p.username))}</h3>
             ${p.displayName ? `<span class="pname">${esc(p.displayName)}</span>` : ''}
-            <div class="pcounts"><span><b data-ref="followers">${stats ? compact(stats.followers) : '–'}</b> Followers</span><span><b>${stats ? compact(stats.following) : '–'}</b> Following</span></div>
+            <div class="pcounts"><span><b data-ref="followers">${stats ? compact(stats.followers) : '–'}</b> <i data-ref="flabel">${stats?.followers === 1 ? 'Follower' : 'Followers'}</i></span><span><b>${stats ? compact(stats.following) : '–'}</b> Following</span></div>
             <div class="pactions">
               ${mine
                 ? `<a class="btn ghost sm" href="https://frontend-xi-umber-45.vercel.app/profile/${encodeURIComponent(accountId)}" target="_blank" rel="noopener noreferrer">Edit profile</a>`
@@ -921,14 +1335,14 @@
         const posts = () => pager(list, {
           load: (page) => api.profilePosts(accountId, page),
           initial: { items: p.posts, next: p.posts.length ? 1 : null },
-          item: (x) => postCard(x),
+          item: (x) => postCard(x, { style: 'article' }),
           empty: mine ? ['edit_note', 'No posts yet', 'Tap the pen to write your first one.'] : ['article', 'No posts yet', `${handle(p.username)} hasn't published anything yet.`],
         });
         posts();
         c.seg = (btn) => {
           setSeg($('.seg', box), btn.dataset.arg);
           if (btn.dataset.arg === 'saved') {
-            pager(list, { load: (page) => api.saved(page), item: (x) => postCard(x), empty: ['bookmark', 'Nothing saved yet', 'Tap the bookmark on any post to keep it here.'] });
+            pager(list, { load: (page) => api.saved(page), item: (x) => postCard(x, { style: 'article' }), empty: ['bookmark', 'Nothing saved yet', 'Save posts from their ⋯ menu to keep them here.'] });
           } else posts();
         };
       } catch (e) {
@@ -947,14 +1361,14 @@
       btn.innerHTML = on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
       animate(btn, { scale: [0.95, 1] }, spring.bouncy);
       const f = $('[data-ref="followers"]', box);
-      if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? 1 : -1)); f.textContent = compact(c.stats.followers); }
+      if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? 1 : -1)); f.textContent = compact(c.stats.followers); const fl = $('[data-ref="flabel"]', box); if (fl) fl.textContent = c.stats.followers === 1 ? 'Follower' : 'Followers'; }
       try {
         await api.setFollowing(accountId, on);
       } catch (e) {
         c.following = !on;
         btn.className = `btn ${!on ? 'ghost' : 'primary'} sm`;
         btn.innerHTML = !on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
-        if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? -1 : 1)); f.textContent = compact(c.stats.followers); }
+        if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? -1 : 1)); f.textContent = compact(c.stats.followers); const fl = $('[data-ref="flabel"]', box); if (fl) fl.textContent = c.stats.followers === 1 ? 'Follower' : 'Followers'; }
         toast(e.message, 'error');
       }
     };
@@ -1008,6 +1422,7 @@
     closeOverlay: () => closeOverlay(),
     tab: (b) => { popAll(); switchTab(b.dataset.arg); },
     compose: () => push('compose'),
+    postMenu: (b) => postMenu(b),
     openPost(b) {
       if (!b.dataset.id) return;
       if (b.dataset.feed) b.classList.add('read');
