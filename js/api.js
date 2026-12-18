@@ -447,6 +447,17 @@
       const p = await api.profile(accountId, page);
       return { items: p.posts, next: p.posts.length ? page + 1 : null };
     },
+    // A writer's most-viewed posts (same endpoint and fields as the app).
+    async topPosts(accountId) {
+      const j = await get(`/profile/top-posts/${encodeURIComponent(accountId)}`);
+      const list = Array.isArray(j) ? j : objList(j?.data ?? j?.content);
+      return objList(list).map((t) => ({
+        id: pick(t, ['postId', 'postid']) || '',
+        headline: t.headline || '',
+        thumb: pick(t, ['thumbnail', 'thumbnaillink']),
+        views: num(t.viewCount),
+      })).filter((t) => t.id);
+    },
     async stats(accountId) {
       const j = await get(`/social/${encodeURIComponent(accountId)}/social-stats`);
       return { followers: num(j?.followersCount), following: num(j?.followingCount) };

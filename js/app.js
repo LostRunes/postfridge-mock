@@ -878,21 +878,46 @@
         c.following = following;
         c.stats = stats;
         if (titleEl) titleEl.textContent = handle(p.username);
-        const joined = p.joinedAt ? p.joinedAt.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : '–';
+        const joinedLong = p.joinedAt ? p.joinedAt.toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : null;
+        const link = safeUrl(p.link);
         box.innerHTML = `
           <div class="prof">
-            ${avatar(p.avatar, p.username, 88)}
-            <h3>${esc(p.displayName || handle(p.username))}</h3>
-            <span class="handle">${esc(handle(p.username))}</span>
-            ${p.about ? `<p class="about">${esc(p.about)}</p>` : ''}
-            ${p.place || safeUrl(p.link) ? `<div class="meta">${p.place ? `<span>${ic('location_on')}${esc(p.place)}</span>` : ''}${safeUrl(p.link) ? `<span>${ic('link')}<a class="link" href="${esc(safeUrl(p.link))}" target="_blank" rel="noopener noreferrer">${esc(safeUrl(p.link).replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a></span>` : ''}</div>` : ''}
-            <div class="stats"><div><b data-ref="followers">${stats ? compact(stats.followers) : '–'}</b><span>Followers</span></div><div><b>${stats ? compact(stats.following) : '–'}</b><span>Following</span></div><div><b style="font-size:17px">${esc(joined)}</b><span>Joined</span></div></div>
-            ${mine ? '' : `<button class="btn ${following ? 'ghost' : 'primary'}" data-act="follow" style="margin-top:6px">${following ? `${ic('check')} Following` : `${ic('person_add')} Follow`}</button>`}
+            ${avatar(p.avatar, p.username, 96)}
+            <h3>${esc(handle(p.username))}</h3>
+            ${p.displayName ? `<span class="pname">${esc(p.displayName)}</span>` : ''}
+            <div class="pcounts"><span><b data-ref="followers">${stats ? compact(stats.followers) : '–'}</b> Followers</span><span><b>${stats ? compact(stats.following) : '–'}</b> Following</span></div>
+            <div class="pactions">
+              ${mine
+                ? `<a class="btn ghost sm" href="https://frontend-xi-umber-45.vercel.app/profile/${encodeURIComponent(accountId)}" target="_blank" rel="noopener noreferrer">Edit profile</a>`
+                : `<button class="btn ${following ? 'ghost' : 'primary'} sm" data-act="follow">${following ? `${ic('check')} Following` : `${ic('person_add')} Follow`}</button>`}
+              <button class="btn ghost sm" data-act="shareProfile">${ic('share')} Share profile</button>
+              ${mine ? `<button class="btn ghost sm pmore" data-act="signOut" aria-label="Sign out">${ic('more_horiz')}</button>` : ''}
+            </div>
           </div>
+          ${p.about || p.place || link || joinedLong ? `<div class="pcard">
+            <h4>About</h4>
+            ${p.about ? `<p class="about">${esc(p.about)}</p>` : ''}
+            ${p.place ? `<span class="pmeta">${ic('location_on')}${esc(p.place)}</span>` : ''}
+            ${link ? `<span class="pmeta">${ic('link')}<a class="link" href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link.replace(/^https?:\/\//, '').replace(/\/$/, ''))}</a></span>` : ''}
+            ${joinedLong ? `<span class="pmeta">${ic('calendar_today')}Joined ${esc(joinedLong)}</span>` : ''}
+          </div>` : ''}
+          <div class="pcard" data-ref="top" hidden><h4>Top Posts</h4><div class="toprail" data-ref="rail"></div></div>
           ${mine ? segHtml([['posts', 'My posts'], ['saved', 'Saved']], 'posts') : `<div class="head-row"><h3>Posts</h3></div>`}
           <div data-ref="list"></div>`;
         animate([...box.children], { opacity: [0, 1], y: [10, 0] }, { duration: 0.3, delay: stagger(0.05) });
         const list = $('[data-ref="list"]', box);
+        api.topPosts(accountId).then((top) => {
+          if (!box.isConnected || !top.length) return;
+          $('[data-ref="rail"]', box).innerHTML = top.slice(0, 5).map((t, i) => `<div class="toppost" role="button" tabindex="0" data-act="openPost" data-id="${esc(t.id)}">
+            <span class="rank r${i % 3}">${i + 1}</span>
+            ${t.thumb && safeUrl(t.thumb) ? `<img src="${esc(safeUrl(t.thumb))}" alt="" loading="lazy">` : '<span class="tp-ph"></span>'}
+            <span class="tp-title">${esc(t.headline || 'Untitled')}</span>
+            <span class="tp-views">${ic('visibility')}${compact(t.views)}</span>
+          </div>`).join('');
+          const card = $('[data-ref="top"]', box);
+          card.hidden = false;
+          animate(card, { opacity: [0, 1], y: [8, 0] }, { duration: 0.3 });
+        }).catch(() => {});
         const posts = () => pager(list, {
           load: (page) => api.profilePosts(accountId, page),
           initial: { items: p.posts, next: p.posts.length ? 1 : null },
@@ -911,10 +936,14 @@
         box.querySelector('[data-retry]').addEventListener('click', load);
       }
     }
+    c.shareProfile = async () => {
+      const url = `https://frontend-xi-umber-45.vercel.app/profile/${encodeURIComponent(accountId)}`;
+      try { await navigator.clipboard.writeText(url); toast('Profile link copied', 'link'); } catch { toast(url, 'link'); }
+    };
     c.follow = async (btn) => {
       const on = !c.following;
       c.following = on;
-      btn.className = `btn ${on ? 'ghost' : 'primary'}`;
+      btn.className = `btn ${on ? 'ghost' : 'primary'} sm`;
       btn.innerHTML = on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
       animate(btn, { scale: [0.95, 1] }, spring.bouncy);
       const f = $('[data-ref="followers"]', box);
@@ -923,7 +952,7 @@
         await api.setFollowing(accountId, on);
       } catch (e) {
         c.following = !on;
-        btn.className = `btn ${!on ? 'ghost' : 'primary'}`;
+        btn.className = `btn ${!on ? 'ghost' : 'primary'} sm`;
         btn.innerHTML = !on ? `${ic('check')} Following` : `${ic('person_add')} Follow`;
         if (c.stats && f) { c.stats.followers = Math.max(0, c.stats.followers + (on ? -1 : 1)); f.textContent = compact(c.stats.followers); }
         toast(e.message, 'error');
