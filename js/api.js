@@ -320,8 +320,91 @@
 
   const normEmail = (e) => String(e || '').trim().toLowerCase();
 
+  /* ---------- live notifications (WebSocket) ----------
+     Same contract as the website and the Flutter app:
+     wss://<backend>/ws/notification?token=<jwt>. Connects only while signed in
+     and the tab is visible. Backoff 1s..30s, 8 attempts. The backend accepts the
+     handshake and then closes with 1003 when the token is bad, so 1003 counts as
+     an auth failure: refresh the token, then reconnect. */
+  const WS_AUTH_CODES = new Set([1003, 1008, 4001, 4003, 4401, 4403]);
+  const DIRECT = 'https://blogpostbackend-pzgx.onrender.com';
+  function liveNotifications(onItems) {
+    const base = /^https?:\/\//.test(BASE) ? BASE : DIRECT; // a local proxy doesn't carry WebSockets
+    let ws = null, retry = null, stable = null, attempts = 0, stopped = false, authRetried = false, opening = false;
+    const live = { state: 'idle', lastClose: null, stop };
+
+    function clearTimers() { clearTimeout(retry); clearTimeout(stable); retry = stable = null; }
+    function drop() {
+      clearTimers();
+      const s = ws; ws = null;
+      if (s) { s.onopen = s.onmessage = s.onerror = s.onclose = null; if (s.readyState <= 1) s.close(); }
+    }
+    function later() {
+      if (stopped || document.visibilityState !== 'visible' || !tokens.access) return;
+      if (attempts >= 8) { live.state = 'gave-up'; return; }
+      const ms = Math.min(30000, 1000 * 2 ** attempts);
+      attempts++;
+      live.state = 'waiting';
+      retry = setTimeout(connect, ms);
+    }
+    async function connect() {
+      if (stopped || ws || document.visibilityState !== 'visible' || !tokens.access) return;
+      if (opening) return;
+      opening = true;
+      try { await refresh(); } finally { opening = false; } // don't open with a token about to expire
+      if (stopped || ws || document.visibilityState !== 'visible' || !tokens.access) return;
+      const url = base.replace(/^http/, 'ws').replace(/\/+$/, '') + '/ws/notification?token=' + encodeURIComponent(tokens.access);
+      let s;
+      try { s = new WebSocket(url); } catch { later(); return; }
+      ws = s;
+      live.state = 'connecting';
+      s.onopen = () => {
+        live.state = 'open';
+        console.info('[ws] connected');
+        // Only count it as healthy once it stays open; a socket the server
+        // closes straight away must keep using up attempts.
+        stable = setTimeout(() => { attempts = 0; authRetried = false; }, 10000);
+      };
+      s.onmessage = (e) => {
+        try {
+          const d = JSON.parse(e.data);
+          const list = (Array.isArray(d) ? d : [d]).filter(isObj).map(notification);
+          if (list.length) onItems(list);
+        } catch { /* not JSON: ignore */ }
+      };
+      s.onclose = async (e) => {
+        if (ws !== s) return;
+        ws = null;
+        clearTimers();
+        live.state = 'closed';
+        live.lastClose = { code: e.code, reason: e.reason };
+        console.info('[ws] closed', e.code, e.reason || '');
+        if (stopped) return;
+        const r = (e.reason || '').toLowerCase();
+        const auth = WS_AUTH_CODES.has(e.code) || ['unauth', 'forbidden', 'expired', 'jwt'].some((w) => r.includes(w));
+        // One forced refresh per run of failures; after that just back off.
+        if (auth && !authRetried) { authRetried = true; await refresh(true); }
+        later();
+      };
+    }
+    function onVisibility() {
+      if (document.visibilityState === 'hidden') { drop(); live.state = 'paused'; }
+      else { attempts = 0; authRetried = false; connect(); }
+    }
+    function stop() {
+      stopped = true;
+      drop();
+      live.state = 'stopped';
+      document.removeEventListener('visibilitychange', onVisibility);
+    }
+    document.addEventListener('visibilitychange', onVisibility);
+    connect();
+    return live;
+  }
+
   const api = {
     BASE,
+    liveNotifications,
     ApiError,
     get signedIn() { return !!tokens.access; },
     cachedUser,

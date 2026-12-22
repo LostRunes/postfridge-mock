@@ -397,7 +397,16 @@
         if (!st.all.length && empty) status.innerHTML = stateHtml(...empty);
       } else st.next = initial.next;
     } else more();
-    return { st, more, reload() { items.innerHTML = ''; Object.assign(st, { next: start, done: false, all: [] }); more(); } };
+    function prepend(list) {
+      if (!list.length) return;
+      if (!st.all.length) status.innerHTML = ''; // drop the empty state
+      items.insertAdjacentHTML('afterbegin', list.map((x, i) => item(x, i)).join(''));
+      const fresh = [...items.children].slice(0, list.length);
+      animate(fresh, { opacity: [0, 1] }, { duration: 0.3 });
+      animate(fresh, { y: [-8, 0] }, spring.soft);
+      st.all.unshift(...list);
+    }
+    return { st, more, prepend, reload() { items.innerHTML = ''; Object.assign(st, { next: start, done: false, all: [] }); more(); } };
   }
 
   /* ---------- navigation stack ---------- */
@@ -625,9 +634,13 @@
         shellEntry = entry;
         entry.state.rendered = {};
         switchTab(S.tab, true);
+        if (api.signedIn) entry.state.live = window.PF.live = api.liveNotifications((list) => liveAlerts(entry, list));
       },
       // The old shell is destroyed after the new one mounts (fade-out), so only clear our own reference.
-      unmount(el, entry) { if (shellEntry === entry) shellEntry = null; },
+      unmount(el, entry) {
+        entry.state.live?.stop();
+        if (shellEntry === entry) shellEntry = null;
+      },
     },
 
     post: {
@@ -1199,8 +1212,8 @@
     },
     alerts: {
       html: () => `<div class="appbar"><h2>Notifications</h2></div><div class="scroll"><div class="pad"><div data-ref="list"></div></div></div>`,
-      mount(pane) {
-        pager($('[data-ref="list"]', pane), {
+      mount(pane, r) {
+        r.pager = pager($('[data-ref="list"]', pane), {
           start: null,
           load: (cursor) => api.notifications(cursor),
           item: (n) => {
@@ -1268,12 +1281,29 @@
       }
     }
     el.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('on', b.dataset.arg === id));
+    if (id === 'alerts') el.querySelector('.nav-btn[data-arg="alerts"] .badge')?.remove();
     if (!instant && prev !== id) {
       animate(pane, { opacity: [0, 1] }, { duration: 0.22 });
       animate(pane, { y: [10, 0] }, spring.snappy);
       const ms = el.querySelector(`.nav-btn[data-arg="${id}"] .ms`);
       if (ms) animate(ms, { scale: [0.7, 1] }, spring.bouncy);
     }
+  }
+
+  /* ---------- live notifications ---------- */
+  const noteKey = (n) => `${n.type}:${n.postId || ''}:${+n.createdAt || ''}`;
+  function liveAlerts(entry, list) {
+    const pg = entry.state.rendered.alerts?.pager;
+    const have = new Set((pg?.st.all || []).map(noteKey));
+    const fresh = list.filter((n) => !have.has(noteKey(n)));
+    if (!fresh.length) return;
+    pg?.prepend(fresh);
+    if (S.tab !== 'alerts' || document.visibilityState !== 'visible') {
+      const btn = entry.el.querySelector('.nav-btn[data-arg="alerts"]');
+      if (btn && !btn.querySelector('.badge')) btn.insertAdjacentHTML('beforeend', '<i class="badge" aria-label="New notifications"></i>');
+    }
+    const n = fresh[0];
+    if (S.tab !== 'alerts') toast(n.author ? `${handle(n.author)} published a new post` : 'New notification', 'notifications');
   }
 
   /* ---------- profile (mine or someone else's) ---------- */
