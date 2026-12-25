@@ -636,7 +636,183 @@
       const next = j?.nextCursor;
       return { items, next: j?.hasMore === true && next != null ? next : null };
     },
+
+    /* points: same calls, fallbacks and messages as the website */
+    pointsProducts: () => withFallback("Couldn't load products.", async () =>
+      listOf(await get('/points/products'), ['products', 'content']).map(product)),
+    pointsProduct: (id) => withFallback("Couldn't load this product.", async () => {
+      const j = await get(`/points/products/${encodeURIComponent(id)}`);
+      if (!isObj(j)) throw new ApiError("Couldn't load this product: invalid response.");
+      return product(j);
+    }),
+    pointsBalance: () => withFallback("Couldn't load your points balance.", async () => {
+      const j = await get('/points/balance');
+      if (typeof j === 'number') return j;
+      if (typeof j === 'string' && j.trim() && Number.isFinite(Number(j))) return Number(j);
+      if (isObj(j)) for (const k of ['balance', 'points', 'totalPoints', 'currentPoints']) if (typeof j[k] === 'number') return j[k];
+      return 0;
+    }),
+    cart: () => withFallback("Couldn't load your cart.", async () =>
+      listOf(await get('/api/cart'), ['items', 'cart', 'content']).map(cartItem)),
+    addToCart: (pid) => withFallback("Couldn't add this product to your cart.", () => post(`/api/cart/${encodeURIComponent(pid)}`)),
+    setCartQty: (pid, q) => withFallback("Couldn't update the quantity.", () =>
+      put(`/api/cart/${encodeURIComponent(pid)}/quantity`, undefined, { query: { quantity: q } })),
+    removeFromCart: (pid) => withFallback("Couldn't remove this item from your cart.", () => del(`/api/cart/${encodeURIComponent(pid)}`)),
+    placeOrder: (pid, quantity, to) => withFallback("Couldn't place your order.", async () => {
+      const j = await post('/points/orders', {
+        productId: Number.isFinite(Number(pid)) ? Number(pid) : pid,
+        quantity,
+        fullName: to.fullName, phoneNumber: to.phoneNumber, deliveryAddress: to.deliveryAddress, nearbyLandmark: to.nearbyLandmark,
+      });
+      return pick(j, ['id']);
+    }),
+    orders: () => withFallback("Couldn't load your orders.", async () =>
+      listOf(await get('/points/orders'), ['orders', 'content']).map(order).sort(newestFirst)),
+    order: (id) => withFallback("Couldn't load this order.", async () => {
+      const j = await get(`/points/orders/${encodeURIComponent(id)}`);
+      if (!isObj(j)) throw new ApiError("Couldn't load this order: invalid response.");
+      return order(j);
+    }),
+    cancelOrder: (id) => withFallback("Couldn't cancel this order.", () => request('PATCH', `/points/orders/${encodeURIComponent(id)}/cancel`)),
+    streak: () => withFallback("Couldn't load your daily streak.", async () => {
+      const v = (await get('/api/tasks/streak'))?.streakCount;
+      if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) throw new ApiError('The daily streak response was invalid.');
+      return v;
+    }),
+    // Tasks with progress; a failed progress call counts as 0 unless all fail.
+    async dailyTasks() {
+      const tasks = await withFallback("Couldn't load the daily tasks.", async () => parseTasks(await get('/api/tasks/all')));
+      const res = await Promise.allSettled(tasks.map((t) => (TASK_PROGRESS[t.type] ? get(TASK_PROGRESS[t.type]) : Promise.resolve(0))));
+      if (tasks.length && res.every((r) => r.status === 'rejected')) throw new ApiError("Couldn't load your task progress.");
+      const rank = (t) => { const i = TASK_ORDER.indexOf(t.type); return i < 0 ? TASK_ORDER.length : i; };
+      return tasks
+        .map((t, i) => {
+          const r = res[i];
+          const raw = r.status === 'fulfilled' ? (isObj(r.value) ? r.value.progress : r.value) : 0;
+          const n = Number(raw);
+          return { ...t, progress: Number.isFinite(n) ? n : 0 };
+        })
+        .sort((a, b) => rank(a) - rank(b));
+    },
+    referral: () => withFallback("Couldn't load your referral details.", async () => {
+      const j = await get('/api/referrals/my');
+      if (!isObj(j)) throw new ApiError('The referral details response was invalid.');
+      const d = isObj(j.data) ? j.data : j;
+      const s = (v) => (v == null || String(v).trim() === '' ? null : String(v).trim());
+      return {
+        referralCode: s(d.referralCode),
+        totalReferrals: num(d.totalReferrals),
+        redeemedReferralCode: s(d.redeemedReferralCode),
+        referralRedeemed: d.referralRedeemed === true,
+      };
+    }),
+    generateReferral: () => withFallback("Couldn't generate a referral code.", async () => {
+      const j = await post('/api/referrals/generate');
+      const d = isObj(j?.data) ? j.data : j;
+      const code = typeof j === 'string' ? j : pick(d, ['referralCode', 'code']);
+      if (!code) throw new ApiError('The referral code response was incomplete.');
+      return code;
+    }),
+    referredUsers: () => withFallback("Couldn't load your referred users.", async () => {
+      const j = await get('/api/referrals/my/users');
+      let list = Array.isArray(j) ? j : Array.isArray(j?.data) ? j.data : null;
+      if (!list && isObj(j)) {
+        const d = isObj(j.data) ? j.data : j;
+        list = [d.users, d.content, d.referrals].find(Array.isArray) || null;
+      }
+      if (!list) throw new ApiError('The referred users response was invalid.');
+      return list.map((u) => pick(u, ['displayName', 'userName', 'username', 'name']) || 'Referred user');
+    }),
   };
+
+  /* ---------- points helpers ---------- */
+  const GENERIC = new Set(['Something went wrong.', 'Not Found', 'Internal Server Error', 'Forbidden', 'Method Not Allowed', 'Bad Request']);
+  // Keep real server messages; use the website's wording for generic ones.
+  async function withFallback(msg, fn) {
+    try { return await fn(); } catch (e) {
+      const m = e?.message || '';
+      if (e?.status === 401 || /^Couldn't reach|session ended/i.test(m)) throw e;
+      if (!m || GENERIC.has(m) || /^Request failed/.test(m)) throw new ApiError(msg, e?.status || 0, e?.data);
+      throw e;
+    }
+  }
+  const listOf = (j, keys) => {
+    if (Array.isArray(j)) return j.filter(isObj);
+    if (isObj(j)) for (const k of keys) if (Array.isArray(j[k])) return j[k].filter(isObj);
+    return [];
+  };
+  function product(j) {
+    return {
+      id: pick(j, ['id']) || '',
+      name: pick(j, ['name']) || 'Product',
+      images: strList(j.images).filter(Boolean),
+      stock: num(j.stock),
+      description: pick(j, ['description']) || '',
+      pointsRequired: num(j.pointsRequired),
+      category: pick(j, ['productCategory']),
+      company: pick(j, ['productCompany']),
+      active: j.active == null || bool(j.active),
+    };
+  }
+  function cartItem(j) {
+    const img = strList(j.images)[0];
+    return {
+      productId: pick(j, ['productId', 'id']) || '',
+      name: pick(j, ['name', 'productName']) || 'Product',
+      stock: num(j.stock),
+      quantity: j.quantity == null ? 1 : num(j.quantity),
+      pointsRequired: num(j.pointsRequired),
+      image: img && /^http/.test(img) ? img : null,
+    };
+  }
+  const STATUS = { PENDING: 'PLACED', ORDERED: 'PLACED', CANCELED: 'CANCELLED' };
+  function order(j) {
+    const raw = String(j.status || '').trim().toUpperCase();
+    const pts = j.pointsUsed ?? j.totalPoints;
+    return {
+      id: pick(j, ['id']) || '',
+      status: STATUS[raw] || raw,
+      rawStatus: j.status,
+      createdAt: parseDate(j.createdAt),
+      productId: pick(j, ['productId']),
+      quantity: j.quantity == null ? 1 : num(j.quantity),
+      productName: pick(j, ['productName']),
+      productImage: pick(j, ['productImage']) || strList(j.productImages)[0] || null,
+      pointsUsed: pts == null ? null : num(pts),
+      fullName: pick(j, ['fullName']),
+      deliveryAddress: pick(j, ['deliveryAddress']),
+      nearbyLandmark: pick(j, ['nearbyLandmark']),
+      phoneNumber: pick(j, ['phoneNumber']),
+    };
+  }
+  const newestFirst = (a, b) => (+(b.createdAt || 0) - +(a.createdAt || 0)) || (num(b.id) - num(a.id));
+  const TASK_PROGRESS = {
+    READ_POST: '/api/tasks/read-post-progress',
+    LIKE_POST: '/api/tasks/like-post-progress',
+    FOLLOW_USER: '/api/tasks/follow-user-progress',
+    DAILY_CHECKIN: '/api/tasks/daily-checkin-progress',
+    CREATE_POST: '/api/tasks/create-post-progress',
+  };
+  const TASK_ORDER = ['READ_POST', 'CREATE_POST', 'LIKE_POST', 'FOLLOW_USER', 'DAILY_CHECKIN'];
+  function parseTasks(j) {
+    const resetOf = (o) => {
+      const v = o?.resetAt ?? o?.resetTime ?? o?.nextResetAt;
+      if (typeof v === 'number' && Number.isFinite(v)) return new Date(v);
+      if (typeof v === 'string' && v.trim()) { const d = new Date(v); return Number.isNaN(+d) ? null : d; }
+      return null;
+    };
+    const root = Array.isArray(j) ? null : (isObj(j?.data) ? j.data : j);
+    const list = Array.isArray(j) ? j.filter(isObj) : listOf(root, ['tasks', 'content']);
+    const wrapReset = resetOf(root);
+    return list.map((t) => ({
+      id: pick(t, ['taskId', 'id']) || '',
+      name: pick(t, ['taskName']) || 'Task',
+      type: String(t.taskType || '').toUpperCase(),
+      target: t.targetCount == null ? 1 : num(t.targetCount),
+      points: num(t.points),
+      resetAt: resetOf(t) || wrapReset,
+    }));
+  }
 
   window.PF = { api };
 })();

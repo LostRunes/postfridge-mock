@@ -1117,6 +1117,7 @@
   const Tabs = {
     home: {
       html: () => `<div class="appbar"><span class="brand"><img src="assets/logo.jpg" alt=""><b>Postfridge</b></span>
+          <button class="icon-btn" data-act="points" aria-label="Points">${ic('redeem')}</button>
           <button class="icon-btn" data-act="tab" data-arg="explore" aria-label="Search">${ic('search')}</button>
           <button class="icon-btn" data-act="tab" data-arg="alerts" aria-label="Notifications">${ic('notifications')}</button></div>
         <div class="scroll"><div class="pad">
@@ -1290,6 +1291,478 @@
     }
   }
 
+  /* ---------- points (rewards store, cart, orders, daily tasks, referrals) ----------
+     Same screens, wording and API calls as the website's /points pages and the
+     Flutter app's lib/features/points. */
+  const pts = (n) => (n == null || !Number.isFinite(Number(n)) ? '—' : Math.round(Number(n)).toLocaleString('en-IN'));
+  const cap = (s) => { const t = String(s || '').replace(/_/g, ' ').trim().toLowerCase(); return t ? t[0].toUpperCase() + t.slice(1) : t; };
+  const coin = (s = 22) => `<span class="pt-coin" style="--c:${s}px" aria-hidden="true"><b>P</b></span>`;
+  const ptAmt = (n, s = 22) => `<span class="pt-amt">${coin(s)}<b>${pts(n)} Points</b></span>`;
+  const ptDate = (d, time = true) => {
+    if (!d) return '—';
+    const day = d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
+    return time ? `${day}, ${d.toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' }).toLowerCase()}` : day;
+  };
+  const ptImg = (url, cls = '') => (safeUrl(url) ? `<img class="pt-img ${cls}" src="${esc(safeUrl(url))}" alt="" loading="lazy">` : `<span class="pt-img ph ${cls}">${ic('redeem')}</span>`);
+  const ptLine = (text, kind = 'muted', retry) => `<div class="pt-line ${kind}">${esc(text)}${retry ? ` <button class="pt-retry" data-act="${retry}">Retry</button>` : ''}</div>`;
+  const ptBack = (title, sub) => `<div class="appbar back"><button class="icon-btn" data-act="back" aria-label="Back">${ic('arrow_back')}</button><div class="pt-head"><h2>${esc(title)}</h2>${sub ? `<span data-ref="sub">${esc(sub)}</span>` : ''}</div></div>`;
+  const storeOrder = (list) => list.filter((p) => p.active).sort((a, b) => a.pointsRequired - b.pointsRequired || Number(a.id) - Number(b.id));
+  const productTile = (p) => `<button class="pt-tile" data-act="openProduct" data-id="${esc(p.id)}">
+      <span class="pt-tile-img">${ptImg(p.images[0])}${p.stock <= 0 ? '<span class="pt-oos">Out of stock</span>' : ''}</span>
+      <b class="pt-name">${esc(p.name)}</b>${ptAmt(p.pointsRequired, 18)}</button>`;
+  const STATUS_UI = {
+    PLACED: ['Placed', 'inventory_2', 'slate'], CONFIRMED: ['Confirmed', 'inventory_2', 'blue'], PROCESSING: ['Processing', 'schedule', 'amber'],
+    SHIPPED: ['Shipped', 'local_shipping', 'sky'], DELIVERED: ['Delivered', 'check', 'green'], CANCELLED: ['Cancelled', 'close', 'red'],
+  };
+  const badge = (o) => { const [label, icon, tone] = STATUS_UI[o.status] || [o.rawStatus ? String(o.rawStatus).trim() : 'Unknown', 'inventory_2', 'slate']; return `<span class="pt-badge ${tone}">${ic(icon)}${esc(label)}</span>`; };
+  const STEPS = ['PLACED', 'CONFIRMED', 'PROCESSING', 'SHIPPED', 'DELIVERED'];
+  function stepper(status) {
+    if (status === 'CANCELLED') return '<div class="pt-cancelled">This order was cancelled.</div>';
+    const a = Math.max(0, STEPS.indexOf(status));
+    const curDone = ['PLACED', 'CONFIRMED', 'DELIVERED'].includes(status);
+    return `<div class="pt-steps">${STEPS.map((s, r) => {
+      const done = r < a || (r === a && curDone), active = r === a && !curDone;
+      return `${r ? `<i class="pt-conn ${r - 1 < a ? 'on' : ''}"></i>` : ''}<span class="pt-step ${done ? 'done' : active ? 'active' : ''}"><span>${done ? ic('check') : r + 1}</span><em>${STATUS_UI[s][0]}</em></span>`;
+    }).join('')}</div>`;
+  }
+  const orderView = (o, p) => ({
+    name: o.productName || p?.name || `Product #${o.productId || ''}`,
+    image: o.productImage || p?.images?.[0] || null,
+    points: o.pointsUsed ?? (p ? p.pointsRequired * o.quantity : null),
+  });
+  const deliveryCard = (o) => `<div class="pt-card"><h4>${ic('location_on')} Delivery Address</h4><b>${esc(o.fullName || '—')}</b><p class="muted">${esc(o.deliveryAddress || '—')}</p>${o.nearbyLandmark ? `<p class="muted">Near ${esc(o.nearbyLandmark)}</p>` : ''}${o.phoneNumber ? `<p class="muted pt-ph">${ic('call')} ${esc(o.phoneNumber)}</p>` : ''}</div>`;
+  const detailsCard = (o, v) => `<div class="pt-card"><h4>Order Details</h4><dl class="pt-dl">
+      <dt>Order ID</dt><dd>#${esc(o.id)}</dd><dt>Order Date</dt><dd>${esc(ptDate(o.createdAt))}</dd>
+      <dt>Points Used</dt><dd>${v.points == null ? '—' : `${pts(v.points)} Points`}</dd><dt>Order Status</dt><dd>${badge(o)}</dd><dt>Payment Method</dt><dd>PostFridge Points</dd></dl></div>`;
+  const itemBox = (o, v) => `<div class="pt-card"><h4>Order Items</h4><div class="pt-item">${ptImg(v.image, 'sm')}<span class="pt-grow"><b>${esc(v.name)}</b><span class="pt-navy">${v.points == null ? '—' : `${pts(v.points)} Points`}</span></span><span class="muted">Qty: ${o.quantity}</span></div></div>`;
+  async function productIndex() {
+    try { return Object.fromEntries((await api.pointsProducts()).map((p) => [p.id, p])); } catch { return {}; }
+  }
+
+  const TASK_UI = {
+    READ_POST: (n) => [`Read ${n} posts`, 'Read and explore more content', 'menu_book', 'home', 'Continue'],
+    CREATE_POST: (n) => [n === 1 ? 'Create a post' : `Create ${n} posts`, 'Share your insights, news or analysis', 'edit', 'write', 'Create'],
+    LIKE_POST: (n) => [`Like ${n} posts`, 'Support great content', 'favorite', 'home', 'Continue'],
+    FOLLOW_USER: (n) => [`Follow ${n} writers`, 'Discover and follow new creators', 'person_add', 'explore', 'Continue'],
+    DAILY_CHECKIN: () => ['Daily check-in', 'Open PostFridge today', 'event_available', 'home', 'Continue'],
+  };
+  function taskRow(t) {
+    const [title, desc, icon, go, label] = (TASK_UI[t.type] || (() => [t.name, '', 'calendar_month', 'home', 'Continue']))(t.target);
+    const done = t.progress >= t.target;
+    const pct = t.target > 0 ? Math.round(Math.min(1, t.progress / t.target) * 100) : 100;
+    return `<div class="pt-task"><div class="pt-task-top"><span class="pt-ticon">${ic(icon)}</span><span class="pt-grow"><b>${esc(title)}</b>${desc ? `<span class="muted">${esc(desc)}</span>` : ''}</span><span class="pt-pill">+${pts(t.points)} pts</span></div>
+      <div class="pt-task-bot"><span class="pt-grow"><span class="pt-frac">${Math.min(t.progress, t.target)}/${t.target}</span><span class="pt-bar"><i class="${done ? 'ok' : ''}" style="width:${pct}%"></i></span></span>
+      ${done ? `<span class="pt-done">${ic('check')}Completed</span>` : `<button class="pt-go" data-act="taskGo" data-arg="${go}">${label}</button>`}</div></div>`;
+  }
+
+  function policyHtml() {
+    const S10 = [
+      ['1. Daily Points Conversion', ['Points earned during the current day will be converted into your redeemable points balance the following day at 12:15 AM (IST).', 'Points earned through eligible activities will be credited after the system completes its daily verification. Points pending verification may not be immediately available for redemption.']],
+      ['2. Genuine Content Matters', ['Every post must contain meaningful, relevant, and original content.', 'Random text, meaningless sentences, repeated content, spam, or posts created only to collect points will not qualify.', 'PostFridge may review content to verify its quality and authenticity before awarding points.', 'Content copied from other websites or creators without proper originality or attribution may be rejected.']],
+      ['3. Fair Follow & Like Rewards', ['Points for following creators and liking posts are awarded only once for each eligible action.', 'If you like a post and then unlike it on the same day, you will not receive points for that action.', 'Similarly, unfollowing a creator after following them will make that activity ineligible for rewards.', 'Repeatedly performing the same action will not generate additional points.']],
+      ['4. Accurate Delivery Information', ['Please provide your correct name, phone number, and complete delivery address when placing an order.', 'If incorrect, misleading, or unverifiable information is found during delivery verification, your order may be cancelled.', '**Points used for an order cancelled due to incorrect or misleading user-provided details will not be reimbursed.', 'Please double-check your information before placing an order.']],
+      ['5. Use Knowledge Responsibly', ['You are welcome to research topics using information available on the internet.', "However, do not simply copy and paste someone else's work. Create your own explanations, add useful insights, and give proper credit to original sources wherever applicable.", 'We encourage learning, research, and responsible content creation.']],
+      ['6. Strictly No Adult or Inappropriate Content', ['18+ content, sexually explicit material, and other prohibited content are not allowed on PostFridge.', 'Publishing such content can result in content removal, suspension, or permanent account termination.', 'Repeated violations or serious misconduct may lead to a permanent ban.']],
+      ['7. No Spam or Reward Manipulation', ['Creating multiple accounts, fake engagement, artificial likes, follow/unfollow manipulation, or any attempt to exploit the reward system is strictly prohibited.', 'Automated or fraudulent activity designed to collect points may result in reward cancellation and account restrictions.']],
+      ['8. One Account, One Genuine Identity', ['Maintain accurate account information. Do not impersonate another person or use misleading information to obtain rewards.', 'PostFridge reserves the right to verify suspicious activity before approving rewards or orders.']],
+      ['9. Points Are Non-Transferable', ['Points belong to the account that earned them. They cannot be transferred, sold, exchanged for cash, or shared with other users unless PostFridge officially introduces such a feature.']],
+      ['10. Our Right to Verify', ['PostFridge may review posts, engagement activities, and reward transactions to maintain a fair platform.', 'Points earned through invalid, fraudulent, or policy-violating activities may be withheld or revoked.', 'PostFridge reserves the right to update reward rules and eligibility criteria when necessary. Material changes will be communicated to users.']],
+    ];
+    return `<div class="ms-grab"><i></i></div><div class="sheet-scroll pt-policy">
+      <h3 class="pt-pol-brand">POSTFRIDGE</h3><b class="pt-pol-sub">POINTS &amp; REWARDS POLICY</b><p class="muted">How to earn points, maintain eligibility, and redeem rewards</p>
+      ${S10.map(([t, items]) => `<h4>${esc(t)}</h4><ul>${items.map((x) => (x.startsWith('**') ? `<li><b>${esc(x.slice(2))}</b></li>` : `<li>${esc(x)}</li>`)).join('')}</ul>`).join('')}
+      <h4>OUR MESSAGE TO YOU</h4><p>PostFridge is built to encourage genuine knowledge sharing, creativity, and community engagement. Earn points by contributing something meaningful, support other creators, explore interesting content, and enjoy the rewards you earn.</p>
+      <p class="pt-c"><b>Create genuinely. Engage honestly. Earn fairly.</b></p><p class="pt-c">Thank you for being a part of PostFridge!</p>
+      <p class="pt-c muted">Need help? Contact <a href="mailto:support@postfridge.com">support@postfridge.com</a></p></div>`;
+  }
+
+  function openReferred() {
+    const box = openOverlay('modal-sheet', `<div class="ms-grab"><i></i></div><h3 class="ms-title">Referred users</h3><div class="sheet-scroll" data-ref="list">${ptLine('Loading referred users…')}</div>`);
+    const list = $('[data-ref="list"]', box);
+    const load = async () => {
+      list.innerHTML = ptLine('Loading referred users…');
+      try {
+        const users = await api.referredUsers();
+        list.innerHTML = users.length ? users.map((u) => `<div class="person">${avatar(null, u, 40)}<span class="who"><b>${esc(u)}</b></span></div>`).join('') : ptLine('No referred users yet.');
+      } catch (e) {
+        list.innerHTML = `${ptLine(e.message, 'bad')}<div class="pt-c"><button class="btn ghost sm" data-act="again">Try again</button></div>`;
+      }
+    };
+    ctrls.set(box, { again: load });
+    load();
+  }
+
+  // "Delivery details": one order per item; from the cart the ordered item is
+  // removed afterwards. Only the X closes it, like the website.
+  function openRedeem(items, { fromCart = false, balance = null, onDone } = {}) {
+    const total = items.reduce((s, i) => s + i.pointsRequired * i.quantity, 0);
+    const short = balance != null && total > balance;
+    const box = openOverlay('modal-sheet', `<div class="ms-grab"><i></i></div>
+      <div class="pt-sheet-head"><h3 class="ms-title">Delivery details</h3><button class="icon-btn" data-act="closeRedeem" aria-label="Close">${ic('close')}</button></div>
+      <form class="sheet-scroll pt-form" data-submit="redeem" novalidate>
+        <span class="input"><input data-ref="fullName" placeholder="Full name" autocomplete="name"></span>
+        <span class="input"><input data-ref="phoneNumber" placeholder="Phone number" inputmode="tel" autocomplete="tel"></span>
+        <span class="input pt-ta"><textarea data-ref="deliveryAddress" rows="3" placeholder="Delivery address" autocomplete="street-address"></textarea></span>
+        <span class="input"><input data-ref="nearbyLandmark" placeholder="Nearby landmark"></span>
+        <div class="pt-sum">${items.map((i) => `<div><span>${esc(i.name)} × ${i.quantity}</span><span>${pts(i.pointsRequired * i.quantity)}</span></div>`).join('')}
+          <hr><div><b>Total points</b><b class="pt-navy">${pts(total)}</b></div>
+          ${balance != null ? `<p class="${short ? 'bad' : 'muted'}">Your balance: ${pts(balance)} points</p>` : ''}</div>
+        <div class="err" data-ref="err" hidden></div>
+        <button class="btn pt-btn" type="submit" ${short ? 'disabled' : ''}>${ic('redeem')} Redeem with ${pts(total)} Points</button>
+      </form>`);
+    // The scrim must not close it.
+    box.previousElementSibling.removeAttribute('data-act');
+    const ordered = new Map();
+    let busyNow = false;
+    ctrls.set(box, {
+      closeRedeem() { if (!busyNow) closeOverlay(); },
+      async redeem() {
+        const v = (k) => $(`[data-ref="${k}"]`, box).value.trim();
+        const to = { fullName: v('fullName'), phoneNumber: v('phoneNumber'), deliveryAddress: v('deliveryAddress'), nearbyLandmark: v('nearbyLandmark') };
+        const err = $('[data-ref="err"]', box);
+        const fail = (m) => { err.innerHTML = `${ic('error')}<span>${esc(m)}</span>`; err.hidden = false; };
+        if (!to.fullName || !to.deliveryAddress || !to.nearbyLandmark) return fail('Please fill in all the fields.');
+        if (!/^\+?[0-9\s-]{10,15}$/.test(to.phoneNumber)) return fail('Please enter a valid phone number.');
+        if (short) return fail("You don't have enough points for this order.");
+        err.hidden = true;
+        const btn = $('button[type="submit"]', box);
+        busyNow = true;
+        busy(btn, true, 'Placing order…');
+        const failures = [];
+        for (const it of items) {
+          if (ordered.has(it.productId)) continue;
+          try { ordered.set(it.productId, await api.placeOrder(it.productId, it.quantity, to)); } catch (e) { failures.push(`${it.name}: ${e.message}`); }
+        }
+        if (fromCart) for (const pid of ordered.keys()) { try { await api.removeFromCart(pid); } catch { /* order is placed; a stale row is harmless */ } }
+        busyNow = false;
+        busy(btn, false);
+        if (failures.length) return fail(failures.join(' • '));
+        await closeOverlay();
+        const ids = [...ordered.values()].filter(Boolean);
+        onDone?.();
+        if (items.length === 1 && ids.length === 1) push('porder', { id: ids[0] });
+        else push('porders');
+      },
+    });
+  }
+
+  Object.assign(Screens, {
+    points: {
+      html: () => `${ptBack('Points')}<div class="scroll"><div class="pad pt">
+        <section class="pt-hero"><div><h1>PostFridge Points</h1><p>Complete tasks, stay consistent, refer friends and earn points to grow on PostFridge.</p>
+          <button class="pt-btn sm" data-act="policy">How It Works ${ic('chevron_right')}</button></div>${coin(64)}</section>
+        <div class="pt-stats">
+          <div class="pt-card pt-stat"><span class="pt-circ">${coin(28)}</span><span><span class="muted">Your Points</span><b data-ref="bal">—</b><span data-ref="balErr"></span></span></div>
+          <div class="pt-card pt-stat"><span class="pt-circ fire">${ic('local_fire_department')}</span><span><span class="muted">Daily Streak</span><span class="pt-pill" data-ref="streak">Loading...</span><span data-ref="streakErr"></span></span></div>
+          <button class="pt-card pt-stat" data-act="referred" data-ref="refBtn" aria-label="View referred users"><span class="pt-circ">${ic('person_add')}</span><span><span class="muted">Total Referrals</span><b data-ref="refs">—</b></span>${ic('chevron_right', 'muted')}</button>
+        </div>
+        <section><div class="pt-title">${ic('redeem')}<h3>Featured Products</h3></div><p class="muted pt-subt">Redeem your points for exclusive merchandise.</p>
+          <div class="pt-links"><button data-act="go" data-arg="porders">My Orders</button><button data-act="go" data-arg="pcart" data-ref="cartLink">Cart (0)</button><button data-act="go" data-arg="pproducts">View All Products</button></div>
+          <div data-ref="featured">${ptLine('Loading products…')}</div></section>
+        <section class="pt-card"><div class="pt-title">${ic('calendar_month')}<h3>Daily Tasks</h3></div><p class="muted pt-subt">Complete these tasks today and earn points.</p>
+          <p class="pt-reset">${ic('schedule')} Resets in <b data-ref="left">--:--:--</b></p><div data-ref="tasks">${ptLine('Loading tasks…')}</div></section>
+        <section class="pt-card" data-ref="refer"></section>
+      </div></div>`,
+      mount(el, params, entry) {
+        const r = (k) => $(`[data-ref="${k}"]`, el);
+        let balance = null, target = null, referral = null, refErr = null, generating = false;
+        const loadBalance = async () => {
+          r('balErr').innerHTML = '';
+          try { balance = await api.pointsBalance(); r('bal').textContent = pts(balance); } catch (e) { r('bal').textContent = '—'; r('balErr').innerHTML = ptLine(e.message, 'bad sm', 'retryBal'); }
+        };
+        const loadStreak = async () => {
+          r('streakErr').innerHTML = ''; r('streak').textContent = 'Loading...';
+          try { const n = await api.streak(); r('streak').textContent = `${n} ${n === 1 ? 'day' : 'days'}`; } catch (e) { r('streak').textContent = 'Unavailable'; r('streakErr').innerHTML = ptLine(e.message, 'bad sm', 'retryStreak'); }
+        };
+        const loadFeatured = async () => {
+          r('featured').innerHTML = ptLine('Loading products…');
+          try {
+            const list = storeOrder(await api.pointsProducts()).slice(0, 8);
+            r('featured').innerHTML = list.length ? `<div class="pt-row">${list.map(productTile).join('')}</div>` : ptLine('No products available yet.');
+          } catch (e) { r('featured').innerHTML = ptLine(e.message, 'bad', 'retryFeatured'); }
+        };
+        const loadCart = async () => { try { r('cartLink').textContent = `Cart (${(await api.cart()).length})`; } catch { /* keep (0) */ } };
+        const loadTasks = async () => {
+          r('tasks').innerHTML = ptLine('Loading tasks…');
+          try {
+            const tasks = await api.dailyTasks();
+            const reset = tasks[0]?.resetAt;
+            const mid = new Date(); mid.setHours(24, 0, 0, 0);
+            target = reset && reset > new Date() ? reset : mid;
+            r('tasks').innerHTML = tasks.length ? tasks.map(taskRow).join('') : ptLine('No tasks available today.');
+          } catch (e) { r('tasks').innerHTML = ptLine(e.message, 'bad', 'retryTasks'); }
+        };
+        const renderRefer = () => {
+          const code = referral?.referralCode;
+          r('refer').innerHTML = `<div class="pt-title">${ic('person_add')}<h3>Refer &amp; Earn</h3><span class="pt-rew"><span class="pt-pill">+20 pts</span><small class="muted">per valid referral</small></span></div>
+            <p class="muted">Invite friends to join PostFridge and both of you earn rewards!</p>
+            ${referral?.referralRedeemed && referral.redeemedReferralCode ? `<p class="muted">You signed up using referral code <b>${esc(referral.redeemedReferralCode)}</b>.</p>` : ''}
+            ${refErr && !referral ? ptLine("Couldn't load referral details.", 'bad', 'retryRefer')
+              : code ? `<div class="pt-code"><b>${esc(code)}</b><button data-act="copyCode" data-ref="copy">${ic('content_copy')}Copy</button></div><div data-ref="copyErr"></div>
+                <button class="btn pt-btn" data-act="invite">${ic('share')} Invite Friends</button>`
+              : `${refErr ? ptLine(refErr, 'bad') : ''}<button class="btn pt-btn" data-act="generate" ${generating || !referral ? 'disabled' : ''}>${generating ? 'Generating...' : !referral ? 'Loading...' : 'Generate referral code'}</button>`}`;
+        };
+        const loadReferral = async () => {
+          refErr = null; renderRefer();
+          try { referral = await api.referral(); r('refs').textContent = String(referral.totalReferrals || 0); r('refBtn').setAttribute('aria-label', `View ${referral.totalReferrals || 0} referred users`); } catch (e) { refErr = e.message; }
+          renderRefer();
+        };
+        const tick = () => {
+          if (!el.isConnected) { clearInterval(timer); return; }
+          if (!target) return;
+          let d = target - new Date();
+          if (d <= 0) { target = null; d = 0; loadTasks(); }
+          const two = (n) => String(n).padStart(2, '0');
+          r('left').textContent = `${two(Math.floor(d / 3600000))}:${two(Math.floor(d / 60000) % 60)}:${two(Math.floor(d / 1000) % 60)}`;
+        };
+        const timer = setInterval(tick, 1000);
+        entry.state.timer = timer;
+        ctrls.set(el, {
+          policy: () => openOverlay('modal-sheet', policyHtml()),
+          referred: () => openReferred(),
+          go: (b) => push(b.dataset.arg),
+          retryBal: loadBalance, retryStreak: loadStreak, retryFeatured: loadFeatured, retryTasks: loadTasks, retryRefer: loadReferral,
+          taskGo(b) {
+            const to = b.dataset.arg;
+            if (to === 'write') { push('compose'); return; }
+            popAll(); switchTab(to);
+          },
+          async generate(b) {
+            generating = true; refErr = null; renderRefer();
+            try { await api.generateReferral(); referral = await api.referral(); } catch (e) { refErr = e.message; }
+            generating = false; renderRefer();
+          },
+          async copyCode() {
+            const btn = r('copy');
+            try {
+              await navigator.clipboard.writeText(referral.referralCode);
+              btn.innerHTML = `${ic('check')}Copied`; btn.classList.add('ok');
+              setTimeout(() => { if (btn.isConnected) { btn.innerHTML = `${ic('content_copy')}Copy`; btn.classList.remove('ok'); } }, 1800);
+            } catch { r('copyErr').innerHTML = ptLine("Couldn't copy the referral code. Please copy it manually.", 'bad sm'); }
+          },
+          async invite() {
+            const code = referral.referralCode;
+            const url = `https://postfridge.com/ref/${encodeURIComponent(code)}`;
+            if (navigator.share) {
+              try { await navigator.share({ title: 'Join me on PostFridge', text: 'Join PostFridge and we both earn rewards!', url }); } catch { /* cancelled */ }
+              return;
+            }
+            try { await navigator.clipboard.writeText(code); toast('Referral code copied'); } catch { toast("Couldn't copy the referral code. Please copy it manually.", 'error'); }
+          },
+        });
+        entry.state.reload = () => { loadBalance(); loadCart(); loadFeatured(); };
+        loadBalance(); loadStreak(); loadReferral(); loadFeatured(); loadCart(); loadTasks();
+      },
+      unmount(el, entry) { clearInterval(entry.state.timer); },
+    },
+
+    pproducts: {
+      html: () => `${ptBack('All Products')}<div class="scroll"><div class="pad pt"><div data-ref="chips"></div><div data-ref="grid">${ptLine('Loading products…')}</div></div></div>`,
+      mount(el) {
+        let all = [], cat = 'ALL';
+        const draw = () => {
+          const cats = [...new Set(all.map((p) => p.category).filter(Boolean))];
+          $('[data-ref="chips"]', el).innerHTML = cats.length >= 2 ? `<div class="chips">${['ALL', ...cats].map((c) => `<button class="chip sm pt-chip ${c === cat ? 'on' : ''}" data-act="cat" data-arg="${esc(c)}">${c === 'ALL' ? 'All' : esc(cap(c))}</button>`).join('')}</div>` : '';
+          const shown = cat === 'ALL' ? all : all.filter((p) => p.category === cat);
+          $('[data-ref="grid"]', el).innerHTML = shown.length ? `<div class="pt-grid">${shown.map(productTile).join('')}</div>` : ptLine('No products found.');
+        };
+        const load = async () => {
+          $('[data-ref="grid"]', el).innerHTML = ptLine('Loading products…');
+          try { all = storeOrder(await api.pointsProducts()); draw(); } catch (e) { $('[data-ref="grid"]', el).innerHTML = ptLine(e.message, 'bad', 'retry'); }
+        };
+        ctrls.set(el, { cat: (b) => { cat = b.dataset.arg; draw(); }, retry: load });
+        load();
+      },
+    },
+
+    pproduct: {
+      html: () => `${ptBack('')}<div class="scroll"><div class="pad pt" data-ref="body">${ptLine('Loading product…')}</div></div>`,
+      mount(el, { id }) {
+        const body = $('[data-ref="body"]', el);
+        let p = null, qty = 1, img = 0, balance = null;
+        const draw = () => {
+          const ok = p.active && p.stock > 0;
+          const q = ok ? Math.min(Math.max(qty, 1), p.stock) : 0;
+          const total = p.pointsRequired * (ok ? q : 1);
+          const short = balance != null && total > balance;
+          const imgs = p.images, i = imgs.length ? img % imgs.length : 0;
+          body.innerHTML = `<p class="pt-crumb">Points › Products › ${esc(p.name)}</p>
+            <div class="pt-card pt-gallery"><span class="pt-main">${ptImg(imgs[i])}${imgs.length > 1 ? `<button class="pt-arrow l" data-act="img" data-arg="-1" aria-label="Previous image">${ic('chevron_left')}</button><button class="pt-arrow r" data-act="img" data-arg="1" aria-label="Next image">${ic('chevron_right')}</button>` : ''}</span>
+              ${imgs.length > 1 ? `<div class="pt-thumbs">${imgs.map((u, j) => `<button class="${j === i ? 'on' : ''}" data-act="thumb" data-arg="${j}">${ptImg(u, 'sm')}</button>`).join('')}</div>` : ''}</div>
+            <h1 class="pt-h1">${esc(p.name)}</h1>
+            <div class="pt-pills">${ok ? `<span class="pt-pill green">${ic('check')}In Stock (${p.stock})</span>` : '<span class="pt-pill red">Out of Stock</span>'}${p.category ? `<span class="pt-pill">${ic('redeem')}${esc(cap(p.category))}</span>` : ''}</div>
+            <div class="pt-price">${ptAmt(p.pointsRequired, 28)}</div>
+            <h4>Description</h4><p class="muted pt-desc">${esc(p.description)}</p>${p.company ? `<p class="muted">Brand: <b class="pt-ink">${esc(cap(p.company))}</b></p>` : ''}
+            <div class="pt-qrow"><h4>Quantity</h4><span class="pt-qty"><button data-act="qty" data-arg="-1" aria-label="Decrease" ${!ok || q <= 1 ? 'disabled' : ''}>${ic('remove')}</button><b>${q}</b><button data-act="qty" data-arg="1" aria-label="Increase" ${!ok || q >= p.stock ? 'disabled' : ''}>${ic('add')}</button></span></div>
+            ${short ? ptLine(`You need ${pts(total - balance)} more points for this.`, 'bad sm left') : ''}
+            <button class="btn pt-btn" data-act="redeemNow" ${!ok || short ? 'disabled' : ''}>${ic('redeem')} Redeem with ${pts(total)} Points</button>
+            <button class="btn ghost pt-btn-o" data-act="addCart">${ic('shopping_cart')} Add to Cart</button><div data-ref="added"></div>`;
+        };
+        const load = async () => {
+          body.innerHTML = ptLine('Loading product…');
+          try {
+            [p, balance] = await Promise.all([api.pointsProduct(id), api.pointsBalance().catch(() => null)]);
+            draw();
+          } catch (e) { body.innerHTML = ptLine(e.status === 404 ? 'Product not found.' : e.message, 'bad', 'retry'); }
+        };
+        ctrls.set(el, {
+          retry: load,
+          img: (b) => { img = (img + Number(b.dataset.arg) + p.images.length) % p.images.length; draw(); },
+          thumb: (b) => { img = Number(b.dataset.arg); draw(); },
+          qty: (b) => { qty = Math.min(Math.max(qty + Number(b.dataset.arg), 1), p.stock); draw(); },
+          redeemNow() {
+            const q = Math.min(Math.max(qty, 1), p.stock);
+            openRedeem([{ productId: p.id, name: p.name, quantity: q, pointsRequired: p.pointsRequired }], { balance });
+          },
+          async addCart(btn) {
+            if (!(p.active && p.stock > 0)) { toast('This product is out of stock.', 'error'); return; }
+            busy(btn, true);
+            try {
+              await api.addToCart(p.id);
+              const q = Math.min(Math.max(qty, 1), p.stock);
+              if (q > 1) await api.setCartQty(p.id, q);
+              $('[data-ref="added"]', el).innerHTML = '<p class="pt-added">Added to cart. <button data-act="toCart">View cart</button></p>';
+            } catch (e) { toast(e.message, 'error'); }
+            busy(btn, false);
+          },
+          toCart: () => push('pcart'),
+        });
+        load();
+      },
+    },
+
+    pcart: {
+      html: () => `${ptBack('Your Cart', ' ')}<div class="scroll"><div class="pad pt" data-ref="body">${ptLine('Loading your cart…')}</div></div>`,
+      mount(el) {
+        const body = $('[data-ref="body"]', el), sub = $('[data-ref="sub"]', el);
+        let items = [], index = {}, balance = null, sel = null;
+        const rowBusy = new Set();
+        const draw = () => {
+          sub.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'} in your cart`;
+          if (!items.length) { body.innerHTML = `<div class="pt-card pt-empty">${ic('shopping_cart')}<p>Your cart is empty.</p><button class="pt-link" data-act="browse">Browse products</button></div>`; return; }
+          const s = items.find((i) => i.productId === sel) || items[0];
+          sel = s.productId;
+          const total = s.pointsRequired * s.quantity;
+          const oos = s.stock <= 0, short = balance != null && total > balance;
+          body.innerHTML = `<div class="pt-card"><p class="muted sm">You can redeem one product at a time. Select the product you want to redeem.</p>
+            ${items.map((i) => {
+              const b = rowBusy.has(i.productId), out = i.stock <= 0;
+              return `<div class="pt-crow"><input type="radio" name="cart-item" data-act="pick" data-arg="${esc(i.productId)}" ${i.productId === sel ? 'checked' : ''} aria-label="Select ${esc(i.name)}">
+                <button class="pt-cimg" data-act="openProduct" data-id="${esc(i.productId)}">${ptImg(index[i.productId]?.images?.[0] || i.image)}</button>
+                <span class="pt-grow"><b>${esc(i.name)}</b><span class="${out ? 'bad' : 'muted'} sm">${out ? 'Out of stock' : `${i.stock} in stock`}</span><span class="pt-navy">${pts(i.pointsRequired * i.quantity)} Points</span>
+                <span class="pt-crow-act"><span class="pt-qty"><button data-act="qty" data-arg="${esc(i.productId)}" data-d="-1" aria-label="Decrease" ${b || out || i.quantity <= 1 ? 'disabled' : ''}>${ic('remove')}</button><b>${i.quantity}</b><button data-act="qty" data-arg="${esc(i.productId)}" data-d="1" aria-label="Increase" ${b || out || i.quantity >= i.stock ? 'disabled' : ''}>${ic('add')}</button></span>
+                <button class="icon-btn pt-del" data-act="remove" data-arg="${esc(i.productId)}" aria-label="Remove item" ${b ? 'disabled' : ''}>${b ? '<span class="spin"></span>' : ic('delete')}</button></span></span></div>`;
+            }).join('')}</div>
+            <div class="pt-card"><h3 class="pt-h3">Order Summary</h3><div class="pt-kv"><span>${esc(s.name)} × ${s.quantity}</span><span>${pts(total)} Points</span></div>
+              <div class="pt-kv hl"><b>Total Points Required</b><b class="pt-navy">${pts(total)} Points</b></div>
+              <div class="pt-balbox">${coin(32)}<span><span class="muted sm">Your Points Balance</span><b>${pts(balance)} Points</b></span></div>
+              ${oos ? ptLine('This product is out of stock.', 'bad sm left') : short ? ptLine('Not enough points for this product.', 'bad sm left') : ''}
+              <button class="btn pt-btn" data-act="redeemSel" ${oos || short || rowBusy.size ? 'disabled' : ''}>${ic('redeem')} Redeem with ${pts(total)} Points</button></div>`;
+        };
+        const load = async (first) => {
+          if (first) body.innerHTML = ptLine('Loading your cart…');
+          try {
+            const [c, idx, bal] = await Promise.all([api.cart(), productIndex(), api.pointsBalance().catch(() => null)]);
+            items = c; index = idx; balance = bal; draw();
+          } catch (e) { body.innerHTML = ptLine(e.message, 'bad', 'retry'); }
+        };
+        ctrls.set(el, {
+          retry: () => load(true),
+          browse: () => push('pproducts'),
+          pick: (b) => { sel = b.dataset.arg; draw(); },
+          async qty(b) {
+            const it = items.find((i) => i.productId === b.dataset.arg);
+            const next = Math.min(Math.max(it.quantity + Number(b.dataset.d), 1), Math.max(it.stock, 1));
+            it.quantity = next; rowBusy.add(it.productId); draw();
+            try { await api.setCartQty(it.productId, next); } catch (e) { toast(e.message, 'error'); }
+            rowBusy.delete(it.productId); await load();
+          },
+          async remove(b) {
+            rowBusy.add(b.dataset.arg); draw();
+            try { await api.removeFromCart(b.dataset.arg); } catch (e) { toast(e.message, 'error'); }
+            rowBusy.delete(b.dataset.arg); await load();
+          },
+          redeemSel() {
+            const s = items.find((i) => i.productId === sel);
+            openRedeem([{ productId: s.productId, name: s.name, quantity: s.quantity, pointsRequired: s.pointsRequired }], { fromCart: true, balance, onDone: () => load() });
+          },
+        });
+        load(true);
+      },
+    },
+
+    porders: {
+      html: () => `${ptBack('My Orders', 'Track and view all your product orders')}<div class="scroll"><div class="pad pt">
+        <div class="pt-tabs">${['All Orders', 'Processing', 'Shipped', 'Delivered', 'Cancelled'].map((t, i) => `<button class="${i ? '' : 'on'}" data-act="tabTo" data-arg="${i}">${t}</button>`).join('')}</div>
+        <div data-ref="list">${ptLine('Loading orders…')}</div></div></div>`,
+      mount(el) {
+        let all = [], index = {}, tab = 0;
+        const match = (o) => [true, ['PLACED', 'CONFIRMED', 'PROCESSING'].includes(o.status), o.status === 'SHIPPED', o.status === 'DELIVERED', o.status === 'CANCELLED'][tab];
+        const draw = () => {
+          const shown = all.filter(match);
+          $('[data-ref="list"]', el).innerHTML = shown.length ? shown.map((o) => {
+            const v = orderView(o, index[o.productId]);
+            return `<button class="pt-card pt-orow" data-act="openOrder" data-arg="${esc(o.id)}">${ptImg(v.image, 'md')}<span class="pt-grow"><b>${esc(v.name)}</b><span class="muted sm">Order #${esc(o.id)} • ${esc(ptDate(o.createdAt, false))}</span><span class="pt-orow-b"><span class="pt-navy">${v.points == null ? '—' : `${pts(v.points)} Points`}</span>${badge(o)}</span></span>${ic('chevron_right', 'muted')}</button>`;
+          }).join('') : ptLine('No orders here yet.');
+        };
+        const load = async () => {
+          try { [all, index] = await Promise.all([api.orders(), productIndex()]); draw(); } catch (e) { $('[data-ref="list"]', el).innerHTML = ptLine(e.message, 'bad', 'retry'); }
+        };
+        ctrls.set(el, {
+          retry: load,
+          tabTo(b) { tab = Number(b.dataset.arg); el.querySelectorAll('.pt-tabs button').forEach((x, i) => x.classList.toggle('on', i === tab)); draw(); },
+          openOrder: (b) => push('porder', { id: b.dataset.arg, onChange: load }),
+        });
+        load();
+      },
+    },
+
+    porder: {
+      html: ({ id }) => `${ptBack('Order Summary', `Order #${id}`)}<div class="scroll"><div class="pad pt" data-ref="body">${ptLine('Loading order…')}</div></div>`,
+      mount(el, { id, onChange }) {
+        const body = $('[data-ref="body"]', el);
+        let o = null, v = null;
+        const load = async () => {
+          try {
+            const [ord, index] = await Promise.all([api.order(id), productIndex()]);
+            o = ord; v = orderView(o, index[o.productId]);
+            const mail = `mailto:support@postfridge.com?subject=${encodeURIComponent(`Help with order #${o.id}`)}&body=${encodeURIComponent(`Hi PostFridge Support,\n\nI need help with my order #${o.id} (${v.name}).\n\n`)}`;
+            body.innerHTML = `<div class="pt-card"><div class="pt-ohead"><span><h3 class="pt-h3">Order #${esc(o.id)}</h3><span class="muted sm">Placed on ${esc(ptDate(o.createdAt))}</span></span>${badge(o)}</div>${stepper(o.status)}</div>
+              ${itemBox(o, v)}${deliveryCard(o)}${detailsCard(o, v)}
+              <div class="pt-card pt-ded"><span class="muted">Points Deducted</span>${v.points == null ? '<b class="pt-big">—</b>' : ptAmt(v.points, 28)}</div>
+              <div class="pt-card"><h4>${ic('headset_mic')} Need Help?</h4><p class="muted">For any queries related to this order, contact PostFridge Support.</p><a class="btn ghost pt-btn-o" href="${esc(mail)}">${ic('mail')} Contact Support</a></div>
+              ${['PLACED', 'CONFIRMED'].includes(o.status) ? `<div class="pt-card"><button class="btn pt-cancel" data-act="cancel">${ic('close')} Cancel Order</button><p class="muted sm pt-c">You can cancel this order only before it is shipped.</p></div>` : ''}`;
+          } catch (e) { body.innerHTML = ptLine(e.status === 404 ? 'Order not found.' : e.message, 'bad', 'retry'); }
+        };
+        ctrls.set(el, {
+          retry: load,
+          async cancel() {
+            const box = openOverlay('dialog', `<span class="pt-xcirc">${ic('close')}</span><h3>Cancel this order?</h3><p>Order #${esc(o.id)} (${esc(v.name)}) will be cancelled. This can't be undone.</p>
+              <div class="err" data-ref="err" hidden></div><div class="dialog-actions"><button class="btn ghost sm" data-act="keep">Keep Order</button><button class="btn danger sm" data-act="yes">Yes, Cancel</button></div>`);
+            let inflight = false;
+            const scrim = box.previousElementSibling;
+            ctrls.set(box, {
+              keep: () => { if (!inflight) closeOverlay(); },
+              async yes(btn) {
+                inflight = true; scrim.removeAttribute('data-act'); busy(btn, true);
+                try {
+                  await api.cancelOrder(o.id);
+                  await closeOverlay();
+                  onChange?.(); load();
+                } catch (e) {
+                  const err = $('[data-ref="err"]', box);
+                  err.innerHTML = `${ic('error')}<span>${esc(e.message || 'Could not cancel the order.')}</span>`; err.hidden = false;
+                  inflight = false; scrim.setAttribute('data-act', 'closeOverlay'); busy(btn, false);
+                }
+              },
+            });
+          },
+        });
+        load();
+      },
+    },
+  });
+
   /* ---------- live notifications ---------- */
   const noteKey = (n) => `${n.type}:${n.postId || ''}:${+n.createdAt || ''}`;
   function liveAlerts(entry, list) {
@@ -1452,6 +1925,8 @@
     closeOverlay: () => closeOverlay(),
     tab: (b) => { popAll(); switchTab(b.dataset.arg); },
     compose: () => push('compose'),
+    points: () => push('points'),
+    openProduct: (b) => { if (b.dataset.id) push('pproduct', { id: b.dataset.id }); },
     postMenu: (b) => postMenu(b),
     openPost(b) {
       if (!b.dataset.id) return;
@@ -1536,6 +2011,7 @@
       if (!shellEntry) enterShell();
       popAll();
       if (step === 'write') { push('compose'); return; }
+      if (step === 'points') { push('points'); return; }
       if (step === 'home' || step === 'following' || step === 'post') {
         switchTab('home');
         setHomeMode(step === 'following' ? 'following' : 'foryou');
